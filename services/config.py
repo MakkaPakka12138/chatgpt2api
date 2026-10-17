@@ -7,6 +7,7 @@ import os
 import sys
 from pathlib import Path
 import time
+from urllib.parse import urlsplit
 
 from services.storage.base import StorageBackend
 
@@ -81,6 +82,17 @@ DEFAULT_THIRD_PARTY_APPS = {
         "url": "https://canvas.best",
     },
 }
+
+DEFAULT_UPSTREAM_RESILIENCE = {
+    "enabled": False,
+    "retry_attempts": 2,
+    "retry_base_delay_secs": 1.0,
+    "retry_max_delay_secs": 8.0,
+    "backup_proxy_url": "",
+    "failover_cooldown_secs": 60,
+}
+
+_PROXY_URL_SCHEMES = {"http", "https", "socks5", "socks5h"}
 
 
 def _normalize_bool(value: object, default: bool = False) -> bool:
@@ -274,6 +286,52 @@ def _normalize_proxy_runtime_settings(value: object) -> dict[str, object]:
             ),
         },
     }
+
+
+def _normalize_float(value: object, default: float, minimum: float, maximum: float) -> float:
+    try:
+        normalized = float(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        normalized = float(default)
+    if normalized != normalized or normalized in (float("inf"), float("-inf")):
+        normalized = float(default)
+    return min(maximum, max(minimum, normalized))
+
+
+def _normalize_upstream_resilience_settings(value: object) -> dict[str, object]:
+    source = value if isinstance(value, dict) else {}
+    default = DEFAULT_UPSTREAM_RESILIENCE
+    retry_attempts = _normalize_positive_int(source.get("retry_attempts"), int(default["retry_attempts"]), 0)
+    base_delay = _normalize_float(
+        source.get("retry_base_delay_secs"), float(default["retry_base_delay_secs"]), 0.5, 10.0,
+    )
+    max_delay = _normalize_float(
+        source.get("retry_max_delay_secs"), float(default["retry_max_delay_secs"]), 1.0, 60.0,
+    )
+    return {
+        "enabled": _normalize_bool(source.get("enabled"), bool(default["enabled"])),
+        "retry_attempts": min(5, retry_attempts),
+        "retry_base_delay_secs": base_delay,
+        "retry_max_delay_secs": max(base_delay, max_delay),
+        "backup_proxy_url": str(source.get("backup_proxy_url") or "").strip(),
+        "failover_cooldown_secs": min(600, _normalize_positive_int(
+            source.get("failover_cooldown_secs"), int(default["failover_cooldown_secs"]), 10,
+        )),
+    }
+
+
+def _validate_upstream_resilience_settings(settings: dict[str, object]) -> None:
+    backup = str(settings.get("backup_proxy_url") or "").strip()
+    if not backup:
+        return
+    if "://" not in backup:
+        backup = f"http://{backup}"
+    try:
+        parts = urlsplit(backup)
+    except ValueError as exc:
+        raise ValueError("备用代理地址格式无效") from exc
+    if parts.scheme.lower() not in _PROXY_URL_SCHEMES or not parts.hostname:
+        raise ValueError("备用代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头，并包含主机名")
 
 
 def _normalize_third_party_apps_settings(value: object) -> dict[str, object]:
@@ -589,12 +647,16 @@ class ConfigStore:
         data["image_storage"] = self.get_image_storage_settings()
         data["chat_completion_cache"] = self.get_chat_completion_cache_settings()
         data["proxy_runtime"] = self.get_public_proxy_runtime_settings()
+        data["upstream_resilience"] = self.get_upstream_resilience_settings()
         data["third_party_apps"] = self.get_third_party_apps_settings()
         data.pop("auth-key", None)
         return data
 
     def get_proxy_settings(self) -> str:
         return str(self.data.get("proxy") or "").strip()
+
+    def get_upstream_resilience_settings(self) -> dict[str, object]:
+        return _normalize_upstream_resilience_settings(self.data.get("upstream_resilience"))
 
     def get_proxy_runtime_settings(self) -> dict[str, object]:
         return _normalize_proxy_runtime_settings(self.data.get("proxy_runtime"))
@@ -639,6 +701,11 @@ class ConfigStore:
                     incoming_runtime["_existing_cf_cookies"] = previous_clearance.get("cf_cookies")
                     incoming_runtime["_existing_cf_clearance"] = previous_clearance.get("cf_clearance")
             next_data["proxy_runtime"] = _normalize_proxy_runtime_settings(incoming_runtime)
+        if "upstream_resilience" in next_data:
+            next_data["upstream_resilience"] = _normalize_upstream_resilience_settings(
+                next_data.get("upstream_resilience")
+            )
+            _validate_upstream_resilience_settings(next_data["upstream_resilience"])
         next_data.pop("backup_state", None)
         self.data = next_data
         self._save()

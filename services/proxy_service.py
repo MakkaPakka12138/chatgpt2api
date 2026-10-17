@@ -14,6 +14,8 @@ from urllib.parse import quote, urlparse
 from curl_cffi.requests import Session
 
 from services.config import config
+from utils.log import logger
+from utils.upstream_retry import is_retryable_upstream_error
 
 
 FlareSolverrRequestMethod = Callable[[str, bytes, dict[str, str], float], bytes]
@@ -48,6 +50,9 @@ class ProxyRuntimeProfile:
     skip_ssl_verify: bool = False
     reset_session_status_codes: tuple[int, ...] = field(default_factory=lambda: (403,))
     clearance: dict[str, object] = field(default_factory=dict, repr=False)
+    proxy_route: str = "primary"
+    proxy_primary_url: str = ""
+    failover_available: bool = False
 
     @property
     def clearance_enabled(self) -> bool:
@@ -168,6 +173,14 @@ class ProxySettingsStore:
         self._provider_cache: dict[str, FlareSolverrClearanceProvider] = {}
         self._flight_locks: dict[tuple[str, str], threading.Lock] = {}
         self._lock = threading.RLock()
+        # Unified-proxy failover state: while the primary route fails, requests
+        # are routed to the configured backup proxy until the cooldown expires.
+        self._failover_lock = threading.Lock()
+        self._failover_until = 0.0
+        self._failover_at = 0.0
+        self._failover_count = 0
+        self._failover_reason = ""
+        self._failover_last_error = ""
 
     def get_profile(
         self,
@@ -214,6 +227,18 @@ class ProxySettingsStore:
             selected_proxy = legacy_proxy
             source = "global"
 
+        failover_available = False
+        proxy_route = "primary"
+        proxy_primary_url = ""
+        failover_enabled, backup_url = self._failover_target()
+        if failover_enabled:
+            failover_available = True
+            if (self._failover_active() and selected_proxy and source in {"global", "runtime"}
+                    and normalize_proxy_url(selected_proxy) != backup_url):
+                proxy_primary_url = normalize_proxy_url(selected_proxy)
+                selected_proxy = backup_url
+                proxy_route = "backup"
+
         return ProxyRuntimeProfile(
             proxy_url=normalize_proxy_url(selected_proxy),
             proxy_source=source,
@@ -224,7 +249,105 @@ class ProxySettingsStore:
             skip_ssl_verify=bool(runtime.get("skip_ssl_verify")) if runtime_enabled else False,
             reset_session_status_codes=_status_codes_tuple(runtime.get("reset_session_status_codes")),
             clearance=clearance,
+            proxy_route=proxy_route,
+            proxy_primary_url=proxy_primary_url,
+            failover_available=failover_available,
         )
+
+    def _resilience_settings(self) -> dict[str, object]:
+        try:
+            settings = self._config.get_upstream_resilience_settings()
+        except AttributeError:
+            settings = {}
+        return settings if isinstance(settings, dict) else {}
+
+    def _failover_target(self) -> tuple[bool, str]:
+        settings = self._resilience_settings()
+        if not bool(settings.get("enabled")):
+            return False, ""
+        backup = normalize_proxy_url(str(settings.get("backup_proxy_url") or ""))
+        return bool(backup), backup
+
+    def _failover_cooldown(self) -> float:
+        settings = self._resilience_settings()
+        try:
+            return max(10.0, min(600.0, float(settings.get("failover_cooldown_secs") or 60)))
+        except (OverflowError, TypeError, ValueError):
+            return 60.0
+
+    def _failover_active(self) -> bool:
+        enabled, _backup = self._failover_target()
+        if not enabled:
+            return False
+        with self._failover_lock:
+            return self._failover_until > time.time()
+
+    def is_failover_active(self) -> bool:
+        return self._failover_active()
+
+    def get_failover_status(self) -> dict[str, object]:
+        enabled, backup = self._failover_target()
+        cooldown = self._failover_cooldown()
+        now = time.time()
+        with self._failover_lock:
+            active = bool(enabled and self._failover_until > now)
+            remaining = max(0.0, self._failover_until - now)
+            return {
+                "enabled": bool(enabled),
+                "backup_configured": bool(backup),
+                "active": active,
+                "activations": self._failover_count,
+                "remaining_seconds": round(remaining, 1) if active else 0,
+                "reason": _redact_url_credentials(self._failover_reason)[:200] if active else "",
+                "last_error": _redact_url_credentials(self._failover_last_error)[:200],
+                "cooldown_secs": cooldown,
+                "last_activated_at": self._failover_at,
+            }
+
+    def report_proxy_failure(self, proxy_url: str = "", error: Exception | str | None = None) -> bool:
+        """Record a transport failure and switch to the backup proxy when possible.
+
+        Returns True when this failure changed the active route (entered or left
+        the backup route). HTTP status errors must not call this method.
+        """
+        enabled, backup = self._failover_target()
+        failed_url = normalize_proxy_url(proxy_url)
+        if not (enabled and failed_url):
+            return False
+        reason = str(error or "network_error")
+        reason = _redact_url_credentials(reason)[:200]
+        now = time.time()
+        if failed_url == backup:
+            # The backup route also failed: return to the primary on the next attempt.
+            with self._failover_lock:
+                was_active = self._failover_until > now
+                self._failover_until = 0.0
+                self._failover_reason = "backup_failed"
+                self._failover_last_error = reason
+                self._failover_at = now
+            if was_active:
+                logger.warning({"event": "upstream_proxy_failover_exit", "reason": "backup_failed",
+                                "error": reason})
+            return was_active
+        unified_urls = {
+            normalize_proxy_url(str(self._config.get_proxy_settings())),
+            normalize_proxy_url(str(self._get_runtime_settings().get("proxy_url") or "")),
+        }
+        unified_urls.discard("")
+        if failed_url not in unified_urls:
+            # Only the unified proxy takes part in failover; dedicated proxies keep their route.
+            return False
+        with self._failover_lock:
+            self._failover_until = now + self._failover_cooldown()
+            self._failover_at = now
+            self._failover_count += 1
+            self._failover_reason = reason
+            self._failover_last_error = reason
+            cooldown = round(self._failover_until - now, 1)
+        logger.warning({"event": "upstream_proxy_failover", "proxy_source": "unified",
+                        "backup_configured": bool(backup), "cooldown_secs": cooldown,
+                        "error": reason})
+        return True
 
     def build_session_kwargs(
         self,
@@ -256,6 +379,10 @@ class ProxySettingsStore:
         options = self.build_session_kwargs(account=account, **kwargs)
         if profile.pool_id:
             return ProxyPoolSession(pool_id=profile.pool_id, **options)
+        failover_enabled, _backup_url = self._failover_target()
+        if (failover_enabled and profile.proxy_url and session_class is Session
+                and profile.proxy_source in {"global", "runtime"}):
+            return FailoverSession(active_proxy_url=profile.proxy_url, reporter=self, **options)
         return session_class(**options)
 
     def build_headers(
@@ -376,6 +503,7 @@ class ProxySettingsStore:
             "clearance_mode": profile.clearance_mode,
             "has_clearance_bundle": cached_count > 0,
             "cached_clearance_hosts": sorted(set(cached_hosts)),
+            "failover": self.get_failover_status(),
         }
 
     def _get_runtime_settings(self) -> dict[str, object]:
@@ -672,6 +800,29 @@ def test_clearance(target_url: str = "https://chatgpt.com") -> dict:
 
 
 proxy_settings = ProxySettingsStore()
+
+
+class FailoverSession(Session):
+    """Unified-proxy session that reports transport failures to drive failover.
+
+    The session keeps using its original route for the whole request; only the
+    next request/session can be switched to the backup proxy. This mirrors the
+    proxy-pool behavior and avoids replaying in-flight work.
+    """
+
+    def __init__(self, active_proxy_url: str = "", reporter=None, **kwargs):
+        self.active_proxy_url = active_proxy_url
+        self._reporter = reporter
+        super().__init__(**kwargs)
+
+    def request(self, *args, **kwargs):
+        try:
+            return super().request(*args, **kwargs)
+        except Exception as exc:
+            if is_retryable_upstream_error(exc):
+                reporter = self._reporter or proxy_settings
+                reporter.report_proxy_failure(self.active_proxy_url, exc)
+            raise
 
 
 class ProxyPoolSession(Session):

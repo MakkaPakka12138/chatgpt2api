@@ -1617,19 +1617,21 @@ def _generate_single_image(
                     continue
                 account_service.remove_invalid_token(token, "image_stream", error=last_error)
                 continue
-            # TLS/SSL 连接错误：自动重试
+            # TLS/SSL 连接错误：自动重试（指数退避 1s → 2s → 4s）
             if not emitted_for_token and is_tls_connection_error(last_error):
                 tls_retry_count += 1
                 if tls_retry_count <= MAX_TLS_RETRIES:
+                    wait_secs = min(2.0 ** (tls_retry_count - 1), 10.0)
                     logger.warning({
                         "event": "image_stream_tls_retry",
                         "request_token": token,
                         "account_email": account_email,
                         "retry_count": tls_retry_count,
                         "index": index,
+                        "wait_secs": wait_secs,
                         "error": last_error[:200],
                     })
-                    time.sleep(min(2.0 * tls_retry_count, 10.0))
+                    time.sleep(wait_secs)
                     continue
             # 连接超时错误（curl 28）：同账号短等待重试，不切换账号
             if not emitted_for_token and is_connection_timeout_error(last_error):

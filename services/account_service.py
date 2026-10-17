@@ -24,6 +24,7 @@ from services.storage.base import StorageBackend
 from services.reference_uploads import UploadLimitError, reference_upload_cache, timestamp, upload_remaining
 from utils.helper import anonymize_token
 from utils.log import logger
+from utils.upstream_retry import backoff_delay_seconds, is_retryable_upstream_error
 
 
 class AccountService:
@@ -1182,6 +1183,10 @@ class AccountService:
         attempted_tokens: set[str] = {self.resolve_access_token(token) for token in (excluded_tokens or ())}
         validation_errors: list[dict[str, Any]] = []
         attempts = 0
+        resilience = config.get_upstream_resilience_settings()
+        retry_attempts = int(resilience.get("retry_attempts") or 0) if resilience.get("enabled") else 0
+        retry_base_delay = float(resilience.get("retry_base_delay_secs") or 1.0)
+        retry_max_delay = float(resilience.get("retry_max_delay_secs") or 8.0)
         for _attempt in range(max_attempts):
             try:
                 access_token = self._acquire_next_candidate_token(
@@ -1200,9 +1205,33 @@ class AccountService:
             attempts += 1
             before = self.get_account(access_token) or {}
             started = time.monotonic()
-            try:
-                account = self.fetch_remote_info(access_token, "get_available_access_token")
-            except Exception as exc:
+            retry_index = 0
+            account = None
+            last_exc: Exception | None = None
+            while True:
+                try:
+                    account = self.fetch_remote_info(access_token, "get_available_access_token")
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if retry_index < retry_attempts and is_retryable_upstream_error(exc):
+                        wait_secs = backoff_delay_seconds(retry_index, retry_base_delay, retry_max_delay)
+                        retry_index += 1
+                        logger.warning({
+                            "event": "image_account_validation_retry",
+                            "attempt": attempts,
+                            "retry": retry_index,
+                            "max_retries": retry_attempts,
+                            "wait_secs": wait_secs,
+                            "account_email": str(before.get("email") or ""),
+                            "token": anonymize_token(access_token),
+                            "error_type": type(exc).__name__,
+                        })
+                        time.sleep(wait_secs)
+                        continue
+                    break
+            if last_exc is not None:
                 self.release_image_slot(access_token)
                 attempted_tokens.add(self.resolve_access_token(access_token))
                 diagnostic = {
@@ -1210,7 +1239,8 @@ class AccountService:
                     "token": anonymize_token(access_token),
                     "account_email": str(before.get("email") or ""),
                     "duration_ms": int((time.monotonic() - started) * 1000),
-                    **validation_diagnostic(exc, access_token),
+                    "network_retries": retry_index,
+                    **validation_diagnostic(last_exc, access_token),
                 }
                 validation_errors.append(diagnostic)
                 logger.warning({"event": "image_account_validation_failed", **diagnostic})

@@ -30,6 +30,7 @@ import {
   type ProxyRuntimeSettings,
   type SettingsConfig,
   type ThirdPartyAppsSettings,
+  type UpstreamResilienceSettings,
 } from "@/lib/api";
 
 export const PAGE_SIZE_OPTIONS = ["50", "100", "200"] as const;
@@ -65,6 +66,52 @@ const DEFAULT_THIRD_PARTY_APPS: ThirdPartyAppsSettings = {
     url: "https://canvas.best",
   },
 };
+
+const DEFAULT_UPSTREAM_RESILIENCE: UpstreamResilienceSettings = {
+  enabled: false,
+  retry_attempts: 2,
+  retry_base_delay_secs: 1.0,
+  retry_max_delay_secs: 8.0,
+  backup_proxy_url: "",
+  failover_cooldown_secs: 60,
+};
+
+function clampConfigNumber(value: unknown, fallback: number, minimum: number, maximum: number): number {
+  const parsed = value === "" || value === null || value === undefined ? Number.NaN : Number(value);
+  const normalized = Number.isFinite(parsed) ? parsed : fallback;
+  return Math.min(maximum, Math.max(minimum, normalized));
+}
+
+function clampConfigInteger(value: unknown, fallback: number, minimum: number, maximum: number): number {
+  return Math.round(clampConfigNumber(value, fallback, minimum, maximum));
+}
+
+function normalizeUpstreamResilience(value: unknown): UpstreamResilienceSettings {
+  const source = typeof value === "object" && value !== null ? value as Partial<UpstreamResilienceSettings> : {};
+  const retryBaseDelaySecs = clampConfigNumber(
+    source.retry_base_delay_secs,
+    DEFAULT_UPSTREAM_RESILIENCE.retry_base_delay_secs,
+    0.5,
+    10,
+  );
+  const retryMaxDelaySecs = Math.max(
+    retryBaseDelaySecs,
+    clampConfigNumber(source.retry_max_delay_secs, DEFAULT_UPSTREAM_RESILIENCE.retry_max_delay_secs, 1, 60),
+  );
+  return {
+    enabled: Boolean(source.enabled),
+    retry_attempts: clampConfigInteger(source.retry_attempts, DEFAULT_UPSTREAM_RESILIENCE.retry_attempts, 0, 5),
+    retry_base_delay_secs: retryBaseDelaySecs,
+    retry_max_delay_secs: retryMaxDelaySecs,
+    backup_proxy_url: String(source.backup_proxy_url || "").trim(),
+    failover_cooldown_secs: clampConfigInteger(
+      source.failover_cooldown_secs,
+      DEFAULT_UPSTREAM_RESILIENCE.failover_cooldown_secs,
+      10,
+      600,
+    ),
+  };
+}
 
 function normalizeProxyRuntime(value: unknown): ProxyRuntimeSettings {
   const source = typeof value === "object" && value !== null ? value as Partial<ProxyRuntimeSettings> : {};
@@ -207,6 +254,7 @@ function normalizeConfig(config: SettingsConfig): SettingsConfig {
       public_base_url: String(imageStorage.public_base_url || ""),
     },
     proxy_runtime: normalizeProxyRuntime(config.proxy_runtime),
+    upstream_resilience: normalizeUpstreamResilience(config.upstream_resilience),
     third_party_apps: normalizeThirdPartyApps(config.third_party_apps),
     backup: {
       ...backup,
@@ -319,6 +367,7 @@ type SettingsStore = {
   setProxyRuntimeField: <K extends keyof ProxyRuntimeSettings>(key: K, value: ProxyRuntimeSettings[K]) => void;
   setProxyRuntimeClearanceField: <K extends keyof ProxyRuntimeSettings["clearance"]>(key: K, value: ProxyRuntimeSettings["clearance"][K]) => void;
   setProxyRuntimeStatusCodesText: (value: string) => void;
+  setUpstreamResilienceField: <K extends keyof UpstreamResilienceSettings>(key: K, value: UpstreamResilienceSettings[K]) => void;
   setInfiniteCanvasField: <K extends keyof ThirdPartyAppsSettings["infinite_canvas"]>(key: K, value: ThirdPartyAppsSettings["infinite_canvas"][K]) => void;
   testImageStorage: () => Promise<void>;
   syncImagesToWebDAV: () => Promise<void>;
@@ -485,6 +534,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
             url: String(config.third_party_apps?.infinite_canvas?.url || DEFAULT_THIRD_PARTY_APPS.infinite_canvas.url).trim(),
           },
         },
+        upstream_resilience: normalizeUpstreamResilience(config.upstream_resilience),
         backup: {
           ...(config.backup as BackupSettings),
           account_id: String(config.backup?.account_id || "").trim(),
@@ -716,6 +766,24 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
           proxy_runtime: normalizeProxyRuntime({
             ...runtime,
             reset_session_status_codes: codes.length > 0 ? codes : [403],
+          }),
+        },
+      };
+    });
+  },
+
+  setUpstreamResilienceField: (key, value) => {
+    set((state) => {
+      if (!state.config) {
+        return {};
+      }
+      const resilience = normalizeUpstreamResilience(state.config.upstream_resilience);
+      return {
+        config: {
+          ...state.config,
+          upstream_resilience: normalizeUpstreamResilience({
+            ...resilience,
+            [key]: value,
           }),
         },
       };

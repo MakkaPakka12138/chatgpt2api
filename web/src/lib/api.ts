@@ -171,6 +171,15 @@ export type ProxyRuntimeResponse = {
   status: ProxyRuntimeStatus;
 };
 
+export type UpstreamResilienceSettings = {
+  enabled: boolean;
+  retry_attempts: number;
+  retry_base_delay_secs: number;
+  retry_max_delay_secs: number;
+  backup_proxy_url: string;
+  failover_cooldown_secs: number;
+};
+
 export type ThirdPartyAppsSettings = {
   infinite_canvas: {
     enabled: boolean;
@@ -210,6 +219,7 @@ export type SettingsConfig = {
   log_levels?: string[];
   image_storage?: ImageStorageSettings;
   proxy_runtime?: ProxyRuntimeSettings;
+  upstream_resilience?: UpstreamResilienceSettings;
   third_party_apps?: ThirdPartyAppsSettings;
   backup?: BackupSettings;
   backup_state?: BackupState;
