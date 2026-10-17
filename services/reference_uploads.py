@@ -104,6 +104,15 @@ class ReferenceUploadCache:
             return sum((token, digest) not in self._entries and (token, digest) not in self._pending
                        for digest in set(digests))
 
+    def covered_digests(self, token: str, digests: tuple[str, ...]) -> set[str]:
+        """Digests that need no new upload: already cached or being uploaded now."""
+        with self._condition:
+            self._prune()
+            return {
+                digest for digest in set(digests)
+                if (token, digest) in self._entries or (token, digest) in self._pending
+            }
+
     def invalidate(self, token: str, file_ids: list[str] | None = None) -> None:
         with self._condition:
             for key in list(self._entries):

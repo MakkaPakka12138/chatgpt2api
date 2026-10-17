@@ -262,6 +262,50 @@ class AccountService:
         remaining = upload_remaining(account)
         return remaining is None or remaining >= max(20, needed)
 
+    @staticmethod
+    def _can_attempt_last_resort_upload(account: dict, reference_digests: tuple[str, ...]) -> bool:
+        """Allow a known upload shortfall as the absolute last resort.
+
+        Requires at least three remaining uploads: dropping the reference list
+        below three images is not considered useful. Only used when no account
+        can cover the request's uncached references; the request may still fail
+        upstream if the remaining uploads run out mid-way.
+        """
+        if not reference_digests:
+            return True
+        blocked_until = timestamp(account.get("upload_blocked_until"))
+        if blocked_until is not None and blocked_until > time.time():
+            return False
+        remaining = upload_remaining(account)
+        return remaining is not None and remaining >= 3
+
+    def reference_keep_count(self, access_token: str, reference_digests: tuple[str, ...]) -> int:
+        """How many leading reference images this account can use right now.
+
+        Cached files cost no upload; each new unique file consumes one known
+        remaining upload. Returns len(reference_digests) when unknown/unlimited.
+        """
+        if not reference_digests:
+            return 0
+        account = self.get_account(access_token) or {}
+        remaining = upload_remaining(account)
+        if remaining is None:
+            return len(reference_digests)
+        blocked_until = timestamp(account.get("upload_blocked_until"))
+        if blocked_until is not None and blocked_until > time.time():
+            return 0
+        covered = reference_upload_cache.covered_digests(access_token, reference_digests)
+        budget = int(remaining)
+        uploaded_new: set[str] = set()
+        for index, digest in enumerate(reference_digests):
+            if digest in covered or digest in uploaded_new:
+                continue
+            if budget <= 0:
+                return index
+            uploaded_new.add(digest)
+            budget -= 1
+        return len(reference_digests)
+
     def reserve_upload(self, access_token: str) -> bool:
         """Reserve one known upload atomically so parallel tasks cannot overspend it."""
         with self._lock:
@@ -1104,6 +1148,33 @@ class AccountService:
             if int(self._image_inflight.get(token, 0)) < max_concurrency
         ]
 
+    def _list_last_resort_candidate_tokens(
+            self,
+            excluded_tokens: set[str] | None = None,
+            plan_type: str | None = None,
+            source_type: str | None = None,
+            plan_types: set[str] | tuple[str, ...] | None = None,
+            reference_digests: tuple[str, ...] = (),
+    ) -> list[str]:
+        """Usable image accounts whose upload quota cannot cover this request.
+
+        These are only considered when the normal ready pool has no candidate
+        that can upload every missing reference image.
+        """
+        excluded = set(excluded_tokens or set())
+        return [
+            token
+            for item in self._accounts.values()
+            if self._is_image_account_available(item)
+               and self._can_attempt_last_resort_upload(item, reference_digests)
+               and not self._can_upload_references(item, reference_digests)
+               and self._account_matches_plan_type(item, plan_type)
+               and self._account_matches_any_plan_type(item, plan_types)
+               and self._account_matches_source_type(item, source_type)
+               and (token := item.get("access_token") or "")
+               and token not in excluded
+        ]
+
     def _acquire_next_candidate_token(
             self,
             excluded_tokens: set[str] | None = None,
@@ -1112,35 +1183,75 @@ class AccountService:
             plan_types: set[str] | tuple[str, ...] | None = None,
             reference_digests: tuple[str, ...] = (),
             preferred_token: str | None = None,
-    ) -> str:
+    ) -> tuple[str, bool]:
         with self._image_slot_condition:
             while True:
-                if not self._list_ready_candidate_tokens(excluded_tokens, plan_type, source_type, plan_types, reference_digests):
-                    raise NoAvailableImageAccountError(
-                        references=bool(reference_digests), account_filter=plan_type or source_type or "",
+                max_concurrency = max(1, int(config.image_account_concurrency or 1))
+                has_ready = bool(self._list_ready_candidate_tokens(
+                    excluded_tokens, plan_type, source_type, plan_types, reference_digests,
+                ))
+                if has_ready:
+                    tokens = self._list_available_candidate_tokens(
+                        excluded_tokens, plan_type, source_type, plan_types, reference_digests,
                     )
-                tokens = self._list_available_candidate_tokens(excluded_tokens, plan_type, source_type, plan_types, reference_digests)
-                if tokens:
+                    if tokens:
+                        preferred = self._resolve_access_token_locked(preferred_token or "")
+                        primary = [token for token in tokens if self._has_preferred_upload_quota(
+                            self._accounts[token], reference_digests)]
+                        fallback = [token for token in tokens if token not in primary]
+                        from services.proxy_pool_service import proxy_pool
+                        for tier in (primary, fallback):
+                            while tier:
+                                choices = tier
+                                if preferred in tier:
+                                    choices = [preferred]
+                                elif reference_digests and config.account_scheduling_mode == "round_robin":
+                                    # Reuse references first within the current quota tier.
+                                    cached = [token for token in tier if reference_upload_cache.missing(token, reference_digests) == 0]
+                                    choices = cached or tier
+                                access_token = self._select_candidate_locked(choices)
+                                if proxy_pool.reserve(self._accounts[access_token]):
+                                    self._image_inflight[access_token] = int(self._image_inflight.get(access_token, 0)) + 1
+                                    return access_token, False
+                                tier.remove(access_token)
+                else:
+                    last_resort_candidates = self._list_last_resort_candidate_tokens(
+                        excluded_tokens, plan_type, source_type, plan_types, reference_digests,
+                    )
+                    if not last_resort_candidates:
+                        raise NoAvailableImageAccountError(
+                            references=bool(reference_digests), account_filter=plan_type or source_type or "",
+                        )
+                    last_resort = [
+                        token for token in last_resort_candidates
+                        if int(self._image_inflight.get(token, 0)) < max_concurrency
+                    ]
                     preferred = self._resolve_access_token_locked(preferred_token or "")
-                    primary = [token for token in tokens if self._has_preferred_upload_quota(
-                        self._accounts[token], reference_digests)]
-                    fallback = [token for token in tokens if token not in primary]
                     from services.proxy_pool_service import proxy_pool
-                    for tier in (primary, fallback):
-                        while tier:
-                            choices = tier
-                            if preferred in tier:
-                                choices = [preferred]
-                            elif reference_digests and config.account_scheduling_mode == "round_robin":
-                                # Reuse references first within the current quota tier.
-                                cached = [token for token in tier if reference_upload_cache.missing(token, reference_digests) == 0]
-                                choices = cached or tier
-                            access_token = self._select_candidate_locked(choices)
-                            if proxy_pool.reserve(self._accounts[access_token]):
-                                self._image_inflight[access_token] = int(self._image_inflight.get(access_token, 0)) + 1
-                                return access_token
-                            tier.remove(access_token)
+                    while last_resort:
+                        choices = [preferred] if preferred in last_resort else last_resort
+                        access_token = self._select_candidate_locked(choices)
+                        if proxy_pool.reserve(self._accounts[access_token]):
+                            self._image_inflight[access_token] = int(self._image_inflight.get(access_token, 0)) + 1
+                            return access_token, True
+                        last_resort.remove(access_token)
                 self._image_slot_condition.wait(timeout=1.0)
+
+    def _log_upload_last_resort(self, access_token: str, reference_digests: tuple[str, ...]) -> None:
+        account = self._accounts.get(access_token) or {}
+        payload = {
+            "source": "get_available_access_token",
+            "token": anonymize_token(access_token),
+            "account_email": str(account.get("email") or ""),
+            "upload_remaining": upload_remaining(account),
+            "missing_uploads": reference_upload_cache.missing(access_token, reference_digests),
+            "reference_count": len(reference_digests),
+        }
+        logger.warning({"event": "image_account_upload_last_resort", **payload})
+        try:
+            log_service.add(LOG_TYPE_ACCOUNT, "低上传额度账号最后兜底", payload)
+        except Exception:
+            logger.warning({"event": "image_account_upload_last_resort_log_write_failed"})
 
     def _select_candidate_locked(self, tokens: list[str]) -> str:
         """Called under the account lock; sequential mode follows stored account order."""
@@ -1189,7 +1300,7 @@ class AccountService:
         retry_max_delay = float(resilience.get("retry_max_delay_secs") or 8.0)
         for _attempt in range(max_attempts):
             try:
-                access_token = self._acquire_next_candidate_token(
+                access_token, used_last_resort = self._acquire_next_candidate_token(
                     excluded_tokens=attempted_tokens,
                     plan_type=plan_type,
                     source_type=source_type,
@@ -1201,6 +1312,8 @@ class AccountService:
                 if validation_errors:
                     raise validation_selection_error(attempts, validation_errors) from exc
                 raise
+            if used_last_resort:
+                self._log_upload_last_resort(access_token, reference_digests)
             attempted_tokens.add(access_token)
             attempts += 1
             before = self.get_account(access_token) or {}
@@ -1257,7 +1370,7 @@ class AccountService:
                 attempted_tokens.add(resolved)
             if (
                     self._is_image_account_available(account or {})
-                    and self._can_upload_references(account or {}, reference_digests)
+                    and (used_last_resort or self._can_upload_references(account or {}, reference_digests))
                     and self._account_matches_plan_type(account or {}, plan_type)
                     and self._account_matches_any_plan_type(account or {}, plan_types)
                     and self._account_matches_source_type(account or {}, source_type)

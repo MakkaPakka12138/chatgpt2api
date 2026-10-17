@@ -228,6 +228,35 @@ class UploadAccountTests(unittest.TestCase):
         self.assertEqual(self.service.get_account(backend.access_token)["upload_remaining"], 1)
         self.assertFalse(self.service._upload_reservations)
 
+    def test_reference_keep_count_accounts_for_cache_and_remaining_uploads(self):
+        digests = tuple(reference_upload_cache.digest(data) for data in (b"keep-a", b"keep-b", b"keep-c", b"keep-d"))
+        self.service.update_account("reference-test-a", {"upload_remaining": 3})
+        self.assertEqual(self.service.reference_keep_count("reference-test-a", digests), 3)
+        reference_upload_cache.get_or_upload("reference-test-a", b"keep-a", lambda: {"file_id": "f-a"})
+        reference_upload_cache.get_or_upload("reference-test-a", b"keep-b", lambda: {"file_id": "f-b"})
+        # Two cached references + two new uploads fit in the three remaining.
+        self.assertEqual(self.service.reference_keep_count("reference-test-a", digests), 4)
+        self.assertEqual(self.service.reference_keep_count("reference-test-a", digests[:2]), 2)
+        self.service.update_account("reference-test-a", {"upload_remaining": None, "upload_reset_at": None})
+        self.assertEqual(self.service.reference_keep_count("reference-test-a", digests), 4)
+
+    def test_reference_budget_request_trims_only_when_three_or_more_fit(self):
+        request = conversation.ConversationRequest(
+            model="gpt-image-2", prompt="p", images=["i1", "i2", "i3", "i4"],
+        )
+        digests = ("d1", "d2", "d3", "d4")
+        account = {"email": "a@example.test", "upload_remaining": 3}
+        with patch.object(conversation, "account_service", self.service), \
+             patch.object(self.service, "reference_keep_count", return_value=3):
+            trimmed = conversation._reference_budget_request(request, "token", digests, account)
+        self.assertEqual(trimmed.images, ["i1", "i2", "i3"])
+        self.assertEqual(request.images, ["i1", "i2", "i3", "i4"])
+        with patch.object(conversation, "account_service", self.service), \
+             patch.object(self.service, "reference_keep_count", return_value=2):
+            unchanged = conversation._reference_budget_request(request, "token", digests, account)
+        self.assertIs(unchanged, request)
+        self.assertEqual(unchanged.images, ["i1", "i2", "i3", "i4"])
+
     def test_single_upstream_result_keeps_four_images(self):
         result = conversation.ImageOutput(kind="result", model="gpt-image-2", index=1, total=1,
                                           data=[{"b64_json": str(i)} for i in range(4)])

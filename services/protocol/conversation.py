@@ -6,7 +6,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Iterable, Iterator
 
@@ -1355,6 +1355,37 @@ def stream_codex_image_outputs(
     raise ImageGenerationError("No image result found in response")
 
 
+def _reference_budget_request(
+        request: ConversationRequest,
+        token: str,
+        reference_digests: tuple[str, ...],
+        account: dict[str, Any],
+) -> ConversationRequest:
+    """Trim leading reference images to the selected account's upload budget.
+
+    Low upload quota accounts picked as the last resort may not be able to
+    upload every uncached reference. Only trim when at least three images remain;
+    otherwise keep the original request and let the upstream upload limit surface.
+    """
+    if not reference_digests:
+        return request
+    keep = account_service.reference_keep_count(token, reference_digests)
+    if keep >= len(reference_digests):
+        return request
+    payload = {
+        "token": token,
+        "account_email": str(account.get("email") or ""),
+        "kept": keep,
+        "total": len(reference_digests),
+        "upload_remaining": account.get("upload_remaining"),
+    }
+    if keep < 3:
+        logger.warning({"event": "image_reference_truncation_skipped", **payload})
+        return request
+    logger.warning({"event": "image_reference_truncated", **payload})
+    return replace(request, images=(request.images or [])[:keep])
+
+
 def _generate_single_image(
         request: ConversationRequest,
         index: int,
@@ -1432,6 +1463,7 @@ def _generate_single_image(
             "account_found": bool(account),
             "index": index,
         })
+        generation_request = _reference_budget_request(request, token, reference_digests, account)
         backend = None
         try:
             backend = OpenAIBackendAPI(access_token=token)
@@ -1441,7 +1473,7 @@ def _generate_single_image(
             outputs: list[ImageOutput] = []
             last_conversation_id = ""
             try:
-                for output in stream_fn(backend, request, index, total):
+                for output in stream_fn(backend, generation_request, index, total):
                     last_conversation_id = output.conversation_id or last_conversation_id
                     if account_email and not output.account_email:
                         output.account_email = account_email

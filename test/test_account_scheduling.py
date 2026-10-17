@@ -82,18 +82,75 @@ class AccountSchedulingTests(unittest.TestCase):
         self.assertEqual(calls, ["schedule-b", "schedule-a"])
         self.assertFalse(self.service._image_inflight)
 
-    def test_low_quota_cannot_override_needed_uploads_or_cooldown(self):
+    def test_low_quota_shortfall_is_last_resort_but_cooldown_still_blocks(self):
         from services.account_selection_errors import NoAvailableImageAccountError
-        digests = tuple(reference_upload_cache.digest(data) for data in (b"one", b"two"))
-        self.service.update_account("schedule-a", {"upload_remaining": 1})
+        from services.log_service import log_service
+        digests = tuple(reference_upload_cache.digest(data) for data in (b"one", b"two", b"three", b"four"))
+        self.service.update_account("schedule-a", {"upload_remaining": 3})
         self.service.update_account("schedule-b", {"quota": 0})
-        with self.assertRaises(NoAvailableImageAccountError):
-            self.select_image(reference_digests=digests)
-        self.service.update_account("schedule-a", {"upload_remaining": 2})
+        with patch.object(log_service, "add") as logged:
+            # 3 remaining uploads cannot cover 4 missing references, but the
+            # account is still tried once no account can cover the request.
+            self.assertEqual(self.select_image(reference_digests=digests), "schedule-a")
+            self.assertEqual(logged.call_args.args[1], "低上传额度账号最后兜底")
+        self.service.update_account("schedule-a", {"upload_remaining": 4})
         self.assertEqual(self.select_image(reference_digests=digests), "schedule-a")
         self.service.mark_upload_limited("schedule-a", "limit", 60)
         with self.assertRaises(NoAvailableImageAccountError):
             self.select_image(reference_digests=digests)
+
+    def test_last_resort_requires_at_least_three_uploads(self):
+        from services.account_selection_errors import NoAvailableImageAccountError
+        digests = tuple(reference_upload_cache.digest(data) for data in (b"one", b"two", b"three", b"four"))
+        self.service.update_account("schedule-a", {"upload_remaining": 2})
+        self.service.update_account("schedule-b", {"quota": 0})
+        with self.assertRaises(NoAvailableImageAccountError):
+            self.select_image(reference_digests=digests)
+
+    def test_last_resort_waits_for_busy_account_instead_of_raising(self):
+        import threading
+        import time
+        from unittest.mock import patch as _patch
+        digests = tuple(reference_upload_cache.digest(data) for data in
+                        (b"ref-one", b"ref-two", b"ref-three", b"ref-four"))
+        self.service.update_account("schedule-a", {"upload_remaining": 3})
+        self.service.update_account("schedule-b", {"quota": 0})
+        self.service.add_account_items([
+            {"access_token": "schedule-c", "type": "free", "status": "正常", "quota": 5, "upload_remaining": 0},
+        ])
+        self.service.fetch_remote_info = lambda token, event="", **kwargs: self.service.get_account(token)
+        result = {}
+        with _patch.dict(config.data, {"image_account_concurrency": 1}), \
+                _patch("services.account_service.log_service.add"):
+            busy = self.service.get_available_access_token(reference_digests=digests)
+            self.assertEqual(busy, "schedule-a")  # shortfall allowed as last resort
+
+            def second_selection():
+                try:
+                    result["token"] = self.service.get_available_access_token(reference_digests=digests)
+                except Exception as exc:  # pragma: no cover - asserted below
+                    result["error"] = exc
+
+            worker = threading.Thread(target=second_selection, daemon=True)
+            worker.start()
+            time.sleep(0.3)
+            # The only last-resort account is busy: wait for a slot, do not fail.
+            self.assertTrue(worker.is_alive())
+            self.assertNotIn("error", result)
+            self.service.release_image_slot(busy)
+            worker.join(3)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(result.get("token"), "schedule-a")
+            self.service.release_image_slot(result["token"])
+
+    def test_last_resort_respects_plan_and_source_filters(self):
+        from services.account_selection_errors import NoAvailableImageAccountError
+        digests = tuple(reference_upload_cache.digest(data) for data in
+                        (b"plan-ref-1", b"plan-ref-2", b"plan-ref-3", b"plan-ref-4"))
+        self.service.update_account("schedule-a", {"upload_remaining": 3})
+        self.service.update_account("schedule-b", {"quota": 0})
+        with self.assertRaises(NoAvailableImageAccountError):
+            self.select_image(reference_digests=digests, plan_type="plus")
 
     def test_busy_primary_proxy_allows_low_upload_fallback(self):
         digests = (reference_upload_cache.digest(b"fallback-reference"),)

@@ -21,7 +21,7 @@ class NoAvailableImageAccountError(AccountSelectionError):
         scope = f"符合 {account_filter} 条件的" if account_filter else "可用的"
         message = f"没有{scope}生图账号，请检查账号状态和图片额度。"
         if references:
-            message += "使用新参考图时，会优先选择上传额度至少剩余 20 次的账号；低额度备用账号也须足够上传本次参考图，且不在上传冷却中。"
+            message += "使用新参考图时，会优先选择上传额度至少剩余 20 次的账号；低额度账号会在没有其他可用账号时最后兜底尝试，剩余上传次数不足时可能触发上游上传上限。"
         super().__init__(message, status_code=429, code="insufficient_quota")
 
 
