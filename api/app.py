@@ -7,7 +7,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-from api import accounts, ai, image_tasks, system, proxy_pool as proxy_pool_api
+from api import accounts, ai, image_tasks, system, registration, proxy_pool as proxy_pool_api
 from api.errors import install_exception_handlers
 from api.support import resolve_web_asset, start_limited_account_watcher
 from services.backup_service import backup_service
@@ -17,6 +17,8 @@ from services.pool_status_service import pool_status_cache
 from services.reference_conversation_cleanup import reference_conversation_cleanup
 from utils.tokenizer import prepare_tokenizers
 from services.proxy_pool_service import proxy_pool
+from services.image_task_service import image_task_service
+from services.account_supply_service import account_supply_service
 
 
 def create_app() -> FastAPI:
@@ -31,6 +33,8 @@ def create_app() -> FastAPI:
         pool_status_thread = pool_status_cache.start(stop_event)
         reference_cleanup_thread = reference_conversation_cleanup.start(stop_event)
         proxy_pool_thread = proxy_pool.start(stop_event)
+        supply_thread = account_supply_service.start(stop_event, image_task_service.demand_snapshot)
+        image_task_thread = image_task_service.start(stop_event)
         backup_service.start()
         config.cleanup_old_images()
         try:
@@ -42,6 +46,8 @@ def create_app() -> FastAPI:
             pool_status_thread.join(timeout=1)
             reference_cleanup_thread.join(timeout=1)
             proxy_pool_thread.join(timeout=1)
+            supply_thread.join(timeout=1)
+            image_task_thread.join(timeout=1)
             backup_service.stop()
 
     app = FastAPI(title="chatgpt2api", version=app_version, lifespan=lifespan)
@@ -58,6 +64,7 @@ def create_app() -> FastAPI:
     app.include_router(image_tasks.create_router())
     app.include_router(system.create_router(app_version))
     app.include_router(proxy_pool_api.create_router())
+    app.include_router(registration.create_router())
 
     @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
     async def serve_web(full_path: str):

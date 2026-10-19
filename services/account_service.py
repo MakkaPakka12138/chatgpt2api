@@ -2102,6 +2102,30 @@ class AccountService:
             return {"items": items, "quarantined": len(self._quarantined_accounts),
                     "cumulative_total": self._cumulative_total}
 
+    def image_capacity_snapshot(self, model="gpt-image-2", reference_digests=(), min_quota=3, require_upload=False) -> dict:
+        from utils.helper import is_codex_image_model, split_image_model
+
+        plan_type, _ = split_image_model(model)
+        codex = is_codex_image_model(model)
+        with self._lock:
+            eligible = [(token, account) for token, account in self._accounts.items()
+                        if self._is_image_account_available(account)
+                        and self._account_matches_source_type(account, "codex" if codex else None)
+                        and self._account_matches_plan_type(account, plan_type)
+                        and self._account_matches_any_plan_type(account, ("plus", "team", "pro") if codex and not plan_type else None)
+                        and (not require_upload or reference_digests or account.get("source_type") == "codex"
+                             or ((timestamp(account.get("upload_blocked_until")) or 0) <= time.time()
+                                 and (upload_remaining(account) is None or upload_remaining(account) >= 4)))
+                        and self._can_upload_references(account, reference_digests)]
+            return {
+                "eligible_accounts": len(eligible),
+                "ready_accounts": sum(int(a.get("quota") or 0) >= min_quota for _, a in eligible),
+                "remaining_total": sum(int(a.get("quota") or 0) for _, a in eligible),
+                "inflight": sum(self._image_inflight.get(token, 0) for token, _ in eligible),
+                "free_slots": sum(max(0, min(int(a.get("quota") or 0), config.image_account_concurrency)
+                                      - self._image_inflight.get(token, 0)) for token, a in eligible),
+            }
+
     def get_stats(self) -> dict:
         with self._lock:
             items = list(self._accounts.values())

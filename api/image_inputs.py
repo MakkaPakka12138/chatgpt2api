@@ -76,6 +76,13 @@ def _payload_from_fields(fields: dict[str, Any]) -> dict[str, Any]:
     }
     if "client_task_id" in fields:
         payload["client_task_id"] = _clean(fields.get("client_task_id"))
+    for field in ("business_task_id", "demand_key"):
+        if field in fields:
+            payload[field] = _clean(fields.get(field))[:200]
+    try:
+        payload["remaining_images"] = max(0, min(10000, int(fields.get("remaining_images") or 0)))
+    except (TypeError, ValueError):
+        raise HTTPException(400, detail={"error": "remaining_images must be an integer"})
     return payload
 
 
@@ -183,7 +190,8 @@ async def parse_image_edit_request(request: Request) -> tuple[dict[str, Any], li
 
     form = await request.form()
     fields: dict[str, Any] = {}
-    for key in ("client_task_id", "prompt", "model", "n", "size", "quality", "response_format", "stream"):
+    for key in ("client_task_id", "business_task_id", "demand_key", "remaining_images",
+                "prompt", "model", "n", "size", "quality", "response_format", "stream"):
         value = form.get(key)
         if isinstance(value, str):
             fields[key] = value

@@ -19,9 +19,11 @@ import { Sub2APIConnections } from "./components/sub2api-connections";
 import { ThirdPartyAppsCard } from "./components/third-party-apps-card";
 import { UserKeysCard } from "./components/user-keys-card";
 import { useSettingsStore } from "./store";
+import { RegistrationCard } from "./components/registration-card";
 
 const settingsTabs = [
   { value: "basic", title: "基础配置" },
+  { value: "registration", title: "账号储备" },
   { value: "backup", title: "备份" },
   { value: "keys", title: "用户密钥" },
   { value: "api-docs", title: "接口接入" },
@@ -94,6 +96,7 @@ function SettingsPageContent() {
         <TabsContent value="basic">
           <ConfigCard />
         </TabsContent>
+        <TabsContent value="registration"><RegistrationCard /></TabsContent>
         <TabsContent value="proxy">
           <ProxyRuntimeCard />
         </TabsContent>

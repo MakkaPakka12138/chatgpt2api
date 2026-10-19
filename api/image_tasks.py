@@ -17,6 +17,10 @@ class ImageGenerationTaskRequest(BaseModel):
     model: str = "gpt-image-2"
     size: str | None = None
     quality: str = "auto"
+    n: int = Field(default=1, ge=1, le=4)
+    business_task_id: str = Field(default="", max_length=200)
+    demand_key: str = Field(default="", max_length=200)
+    remaining_images: int = Field(default=0, ge=0, le=10000)
 
 
 class ResumePollRequest(BaseModel):
@@ -64,6 +68,10 @@ def create_router() -> APIRouter:
                 size=body.size,
                 quality=body.quality,
                 base_url=resolve_image_base_url(request),
+                n=body.n,
+                business_task_id=body.business_task_id,
+                demand_key=body.demand_key,
+                remaining_images=body.remaining_images,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
@@ -95,9 +103,21 @@ def create_router() -> APIRouter:
                 base_url=resolve_image_base_url(request),
                 images=images,
                 masks=masks,
+                n=payload["n"],
+                business_task_id=payload.get("business_task_id", ""),
+                demand_key=payload.get("demand_key", ""),
+                remaining_images=payload.get("remaining_images", 0),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+
+    @router.post("/api/image-tasks/{task_id}/cancel")
+    async def cancel_image_task(task_id: str, authorization: str | None = Header(default=None)):
+        identity = require_identity(authorization)
+        try:
+            return await run_in_threadpool(image_task_service.cancel, identity, task_id)
+        except ValueError as exc:
+            raise HTTPException(404, detail={"error": str(exc)}) from exc
 
     @router.post("/api/image-tasks/{task_id}/resume-poll")
     async def resume_image_poll(

@@ -82,7 +82,8 @@ def create_router(app_version: str) -> APIRouter:
     @router.get("/api/pool/status")
     async def get_pool_status(authorization: str | None = Header(default=None)):
         require_admin(authorization)
-        return pool_status_cache.get()
+        from services.account_supply_service import account_supply_service
+        return {**pool_status_cache.get(), "registration_supply": account_supply_service.status()}
 
     @router.get("/api/settings")
     async def get_settings(authorization: str | None = Header(default=None)):

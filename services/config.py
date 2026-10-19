@@ -10,6 +10,7 @@ import time
 from urllib.parse import urlsplit
 
 from services.storage.base import StorageBackend
+from services.registration_settings import normalize_registration, public_registration, validate_registration
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = BASE_DIR / "data"
@@ -649,6 +650,7 @@ class ConfigStore:
         data["proxy_runtime"] = self.get_public_proxy_runtime_settings()
         data["upstream_resilience"] = self.get_upstream_resilience_settings()
         data["third_party_apps"] = self.get_third_party_apps_settings()
+        data["registration"] = public_registration(self.get_registration_settings())
         data.pop("auth-key", None)
         return data
 
@@ -681,6 +683,17 @@ class ConfigStore:
             raise ValueError("账号调度模式必须为轮询或顺序使用")
         next_data = dict(self.data)
         next_data.update(dict(data or {}))
+        if "registration" in data:
+            if not isinstance(data["registration"], dict):
+                raise ValueError("registration 必须是配置对象")
+            previous = self.get_registration_settings()
+            incoming = dict(data.get("registration") or {})
+            if not incoming.get("api_key"):
+                incoming["api_key"] = previous["api_key"]
+            if incoming.pop("clear_api_key", False):
+                incoming["api_key"] = ""
+            next_data["registration"] = normalize_registration({**previous, **incoming})
+            validate_registration(next_data["registration"])
         if "backup" in next_data:
             next_data["backup"] = _normalize_backup_settings(next_data.get("backup"))
         if "image_storage" in next_data:
@@ -713,6 +726,9 @@ class ConfigStore:
 
     def get_backup_settings(self) -> dict[str, object]:
         return _normalize_backup_settings(self.data.get("backup"))
+
+    def get_registration_settings(self) -> dict[str, object]:
+        return normalize_registration(self.data.get("registration"))
 
     def get_image_storage_settings(self) -> dict[str, object]:
         return _normalize_image_storage_settings(self.data.get("image_storage"))

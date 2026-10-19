@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import base64
+import hashlib
 import threading
 import time
 from collections.abc import Callable
@@ -13,6 +15,11 @@ from utils.time_range import utc_datetime
 from services.content_filter import request_text
 from services.log_service import LOG_TYPE_CALL, exception_log_fields, log_service
 from services.protocol import openai_v1_image_edit, openai_v1_image_generations
+from services.account_service import account_service
+from services.account_supply_service import account_supply_service
+from services.reference_uploads import reference_upload_cache
+from utils.helper import is_codex_image_model
+from utils.log import logger
 
 TASK_STATUS_QUEUED = "queued"
 TASK_STATUS_RUNNING = "running"
@@ -65,6 +72,9 @@ def _public_task(task: dict[str, Any]) -> dict[str, Any]:
         "model": task.get("model"),
         "size": task.get("size"),
         "quality": task.get("quality"),
+        "n": task.get("n", 1),
+        "phase": task.get("phase") or task.get("status"),
+        "business_task_id": task.get("business_task_id", ""),
         "created_at": task.get("created_at"),
         "updated_at": task.get("updated_at"),
     }
@@ -76,6 +86,8 @@ def _public_task(task: dict[str, Any]) -> dict[str, Any]:
         item["usage"] = task.get("usage")
     if task.get("error"):
         item["error"] = task.get("error")
+    if task.get("error_code"):
+        item["error_code"] = task["error_code"]
     if task.get("progress"):
         item["progress"] = task.get("progress")
     if task.get("duration_ms") is not None:
@@ -107,6 +119,10 @@ class ImageTaskService:
         self.retention_days_getter = retention_days_getter or (lambda: config.image_retention_days)
         self._lock = threading.RLock()
         self._tasks: dict[str, dict[str, Any]] = {}
+        self._active: set[str] = set()
+        self._wake = threading.Event()
+        self._thread = None
+        self._completed_images: list[tuple[float, int]] = []
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._lock:
             self._tasks = self._load_locked()
@@ -125,11 +141,18 @@ class ImageTaskService:
         size: str | None,
         quality: str = "auto",
         base_url: str = "",
+        n: int = 1,
+        business_task_id: str = "",
+        demand_key: str = "",
+        remaining_images: int = 0,
     ) -> dict[str, Any]:
         payload = {
             "prompt": prompt,
             "model": model,
-            "n": 1,
+            "n": n,
+            "business_task_id": business_task_id,
+            "demand_key": demand_key,
+            "remaining_images": remaining_images,
             "size": size,
             "quality": quality,
             "response_format": "url",
@@ -149,13 +172,20 @@ class ImageTaskService:
         base_url: str = "",
         images: list[tuple[bytes, str, str]] | None = None,
         masks: list[tuple[bytes, str, str]] | None = None,
+        n: int = 1,
+        business_task_id: str = "",
+        demand_key: str = "",
+        remaining_images: int = 0,
     ) -> dict[str, Any]:
         payload = {
             "prompt": prompt,
             "images": images or [],
             "mask": masks or [],
             "model": model,
-            "n": 1,
+            "n": n,
+            "business_task_id": business_task_id,
+            "demand_key": demand_key,
+            "remaining_images": remaining_images,
             "size": size,
             "quality": quality,
             "response_format": "url",
@@ -198,14 +228,25 @@ class ImageTaskService:
         task_id = _clean(client_task_id)
         if not task_id:
             raise ValueError("client_task_id is required")
+        if len(task_id) > 200:
+            raise ValueError("client_task_id is too long")
+        if not 1 <= int(payload.get("n") or 1) <= 4:
+            raise ValueError("n must be between 1 and 4")
         owner = _owner_id(identity)
         key = _task_key(owner, task_id)
         now = _now_iso()
-        should_start = False
+        serializable = dict(payload)
+        for field in ("images", "mask"):
+            serializable[field] = [[base64.b64encode(data).decode("ascii"), name, mime]
+                                   for data, name, mime in payload.get(field) or []]
+        fingerprint_data = {k: v for k, v in serializable.items() if k not in {"base_url", "remaining_images"}}
+        fingerprint = hashlib.sha256(json.dumps(fingerprint_data, sort_keys=True).encode()).hexdigest()
         with self._lock:
             cleaned = self._cleanup_locked()
             task = self._tasks.get(key)
             if task is not None:
+                if task.get("fingerprint") and task["fingerprint"] != fingerprint:
+                    raise ValueError("client_task_id already exists with different input")
                 if cleaned:
                     self._save_locked()
                 return _public_task(task)
@@ -213,6 +254,15 @@ class ImageTaskService:
                 "id": task_id,
                 "owner_id": owner,
                 "status": TASK_STATUS_QUEUED,
+                "phase": "queued_generation",
+                "n": int(payload.get("n") or 1),
+                "business_task_id": _clean(payload.get("business_task_id")),
+                "demand_key": _clean(payload.get("demand_key")) or task_id,
+                "forecast_images": max(0, min(10000, int(payload.get("remaining_images") or 0)) - int(payload.get("n") or 1)),
+                "forecast_until": time.time() + 300,
+                "fingerprint": fingerprint,
+                "identity": {k: identity.get(k) for k in ("id", "name", "role")},
+                "reference_digests": [reference_upload_cache.digest(data) for data, _, _ in payload.get("images") or []],
                 "mode": mode,
                 "model": _clean(payload.get("model"), "gpt-image-2"),
                 "size": _clean(payload.get("size")),
@@ -221,19 +271,109 @@ class ImageTaskService:
                 "updated_at": now,
                 "created_ts": time.time(),
             }
+            input_path = self._input_path(key)
+            input_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = input_path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(serializable, ensure_ascii=False), encoding="utf-8")
+            temporary.replace(input_path)
             self._tasks[key] = task
             self._save_locked()
-            should_start = True
-
-        if should_start:
-            thread = threading.Thread(
-                target=self._run_task,
-                args=(key, mode, payload, dict(identity), _clean(payload.get("model"), "gpt-image-2")),
-                name=f"image-task-{task_id[:16]}",
-                daemon=True,
-            )
-            thread.start()
+        self._wake.set()
+        account_supply_service.wake()
         return _public_task(task)
+
+    def _input_path(self, key):
+        return self.path.parent / "image_task_inputs" / (hashlib.sha256(key.encode()).hexdigest() + ".json")
+
+    def _read_input(self, key):
+        payload = json.loads(self._input_path(key).read_text(encoding="utf-8"))
+        for field in ("images", "mask"):
+            payload[field] = [(base64.b64decode(data), name, mime) for data, name, mime in payload.get(field) or []]
+        return payload
+
+    def demand_snapshot(self):
+        now = time.time()
+        with self._lock:
+            tasks = [task for task in self._tasks.values() if not is_codex_image_model(task.get("model"))]
+            latest = {}
+            for task in tasks:
+                key = (task["owner_id"], task.get("demand_key") or task["id"])
+                if key not in latest or float(task.get("created_ts") or 0) > float(latest[key].get("created_ts") or 0):
+                    latest[key] = task
+            pending = sum(int(task.get("n") or 1) for task in tasks if task["status"] in UNFINISHED_STATUSES)
+            forecast = sum(int(task.get("forecast_images") or 0) for task in latest.values()
+                           if float(task.get("forecast_until") or 0) > now)
+            self._completed_images = [(at, n) for at, n in self._completed_images if at > now - 300]
+            references = next((task.get("reference_digests") for task in tasks
+                               if task["status"] in UNFINISHED_STATUSES and task.get("reference_digests")), [])
+            return {"pending_images": pending + forecast,
+                    "image_rate": sum(n for _, n in self._completed_images) / 300,
+                    "reference_digests": references}
+
+    def start(self, stop_event):
+        def dispatcher():
+            while not stop_event.is_set():
+                try:
+                    self._dispatch()
+                except Exception as exc:
+                    logger.warning({"event": "image_task_dispatch_failed", "error_type": type(exc).__name__})
+                self._wake.wait(1)
+                self._wake.clear()
+        self._thread = threading.Thread(target=dispatcher, name="image-task-dispatch", daemon=True)
+        self._thread.start()
+        return self._thread
+
+    def _dispatch(self):
+        settings = config.get_registration_settings()
+        with self._lock:
+            queued = sorted(((key, task) for key, task in self._tasks.items() if task["status"] == TASK_STATUS_QUEUED),
+                            key=lambda pair: float(pair[1].get("created_ts") or 0))
+            for key, task in queued:
+                if key in self._active:
+                    continue
+                if time.time() - float(task.get("created_ts") or time.time()) > settings["account_wait_seconds"]:
+                    self._update_task(key, status=TASK_STATUS_ERROR, phase="error", error_code="capacity_unavailable",
+                                      forecast_images=0, error="等待生图资源超时，请检查账号和注册服务")
+                    continue
+                if len(self._active) >= settings["generation_concurrency"]:
+                    break
+                capacity = account_service.image_capacity_snapshot(task["model"], tuple(task.get("reference_digests") or ()))
+                reserved = sum(int(self._tasks[k].get("n") or 1) for k in self._active if k in self._tasks)
+                if capacity["remaining_total"] - reserved < task.get("n", 1) or capacity["free_slots"] <= 0:
+                    if not settings["enabled"] and not self._active and capacity["remaining_total"] < task.get("n", 1):
+                        self._update_task(key, status=TASK_STATUS_ERROR, phase="error", error_code="capacity_unavailable",
+                                          forecast_images=0, error="没有可用生图账号，自动补号未启用")
+                    elif task.get("phase") != "waiting_account":
+                        self._update_task(key, phase="waiting_account", progress="等待可用账号")
+                    continue
+                try:
+                    payload = self._read_input(key)
+                except (OSError, ValueError) as exc:
+                    self._update_task(key, status=TASK_STATUS_ERROR, phase="error", error="任务输入无法恢复", error_code="input_unavailable", forecast_images=0)
+                    continue
+                self._active.add(key)
+                self._update_task(key, status=TASK_STATUS_RUNNING, phase="generating", progress="")
+                thread = threading.Thread(target=self._run_task,
+                    args=(key, task["mode"], payload, dict(task.get("identity") or {"id": task["owner_id"]}), task["model"]),
+                    name=f"image-task-{task['id'][:16]}", daemon=True)
+                try:
+                    thread.start()
+                except Exception:
+                    self._active.discard(key)
+                    self._update_task(key, status=TASK_STATUS_QUEUED, phase="queued_generation")
+
+    def cancel(self, identity, task_id):
+        key = _task_key(_owner_id(identity), _clean(task_id))
+        with self._lock:
+            task = self._tasks.get(key)
+            if task is None:
+                raise ValueError("task not found")
+            if task["status"] not in TERMINAL_STATUSES:
+                if key in self._active:
+                    self._update_task(key, cancel_requested=True, phase="cancelling", forecast_images=0)
+                else:
+                    self._update_task(key, status=TASK_STATUS_ERROR, phase="error", error="任务已取消", error_code="cancelled", forecast_images=0)
+            return _public_task(task)
 
     def _run_task(
         self,
@@ -244,7 +384,6 @@ class ImageTaskService:
         model: str,
     ) -> None:
         started = time.time()
-        self._update_task(key, status=TASK_STATUS_RUNNING, error="")
         # 创建进度回调，每个步骤完成后更新任务状态
         def progress_callback(step: str) -> None:
             if step == "image_stream_resolve_start":
@@ -253,6 +392,7 @@ class ImageTaskService:
         # 将进度回调添加到 payload 中（handler 会提取并传递给 ConversationRequest）
         payload_with_progress = {**payload, "progress_callback": progress_callback}
         try:
+            self._update_task(key, status=TASK_STATUS_RUNNING, phase="generating", error="")
             handler = self.edit_handler if mode == "edit" else self.generation_handler
             result = handler(payload_with_progress)
             if not isinstance(result, dict):
@@ -271,7 +411,12 @@ class ImageTaskService:
                 raise error
             usage = result.get("usage")
             duration_ms = int((time.time() - started) * 1000)
-            self._update_task(key, status=TASK_STATUS_SUCCESS, data=data, usage=usage, error="", duration_ms=duration_ms)
+            with self._lock:
+                cancelled = bool(self._tasks.get(key, {}).get("cancel_requested"))
+                self._completed_images.append((time.time(), len(data)))
+            self._update_task(key, status=TASK_STATUS_ERROR if cancelled else TASK_STATUS_SUCCESS,
+                              phase="error" if cancelled else "success", data=[] if cancelled else data, usage=usage,
+                              error="任务已取消" if cancelled else "", error_code="cancelled" if cancelled else "", duration_ms=duration_ms)
             self._log_call(
                 identity,
                 mode,
@@ -287,8 +432,14 @@ class ImageTaskService:
             account_email = _clean(getattr(exc, "account_email", ""))
             conversation_id = _clean(getattr(exc, "conversation_id", ""))
             duration_ms = int((time.time() - started) * 1000)
-            self._update_task(key, status=TASK_STATUS_ERROR, error=error_message, data=[],
+            with self._lock:
+                cancelled = bool(self._tasks.get(key, {}).get("cancel_requested"))
+            waiting = getattr(exc, "code", "") == "insufficient_quota" and config.get_registration_settings()["enabled"] and not cancelled
+            self._update_task(key, status=TASK_STATUS_QUEUED if waiting else TASK_STATUS_ERROR,
+                              phase="waiting_account" if waiting else "error",
+                              error="" if waiting else error_message, error_code=getattr(exc, "code", "upstream_error"), data=[],
                               duration_ms=duration_ms,
+                              **({} if waiting else {"forecast_images": 0}),
                               **({"conversation_id": conversation_id} if conversation_id else {}))
             self._log_call(
                 identity,
@@ -302,6 +453,11 @@ class ImageTaskService:
                 account_email=account_email,
                 exception=exc,
             )
+        finally:
+            with self._lock:
+                self._active.discard(key)
+            self._wake.set()
+            account_supply_service.wake()
 
     def _log_call(
         self,
@@ -391,6 +547,10 @@ class ImageTaskService:
                 "started_ts": item.get("started_ts"),
                 "duration_ms": item.get("duration_ms"),
             }
+            for field in ("phase", "n", "fingerprint", "identity", "business_task_id", "demand_key",
+                          "forecast_images", "forecast_until", "reference_digests", "error_code", "conversation_id", "cancel_requested"):
+                if field in item:
+                    task[field] = item[field]
             data = item.get("data")
             if isinstance(data, list):
                 task["data"] = data
@@ -413,8 +573,15 @@ class ImageTaskService:
         changed = False
         for task in self._tasks.values():
             if task.get("status") in UNFINISHED_STATUSES:
-                task["status"] = TASK_STATUS_ERROR
-                task["error"] = "服务已重启，未完成的图片任务已中断"
+                key = _task_key(task["owner_id"], task["id"])
+                if task["status"] == TASK_STATUS_QUEUED and self._input_path(key).exists():
+                    task["phase"] = "queued_generation"
+                else:
+                    task["status"] = TASK_STATUS_ERROR
+                    task["phase"] = "error"
+                    task["forecast_images"] = 0
+                    task["error_code"] = "execution_interrupted"
+                    task["error"] = "服务已重启，已开始的生图任务状态不确定，未自动重复生成"
                 task["updated_at"] = _now_iso()
                 changed = True
         return changed

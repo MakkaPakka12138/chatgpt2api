@@ -321,6 +321,10 @@ export type ImageResponse = {
 export type ImageTask = {
   id: string;
   status: "queued" | "running" | "success" | "error";
+  phase?: "waiting_account" | "queued_generation" | "generating" | "cancelling" | "success" | "error";
+  n?: number;
+  business_task_id?: string;
+  error_code?: string;
   mode: "generate" | "edit";
   model?: ImageModel;
   size?: string;
