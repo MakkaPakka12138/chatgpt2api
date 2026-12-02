@@ -40,3 +40,36 @@ func TestForkSettingsDefaultsAndUpdate(t *testing.T) {
 		t.Fatalf("settings not persisted: %v", err)
 	}
 }
+
+func TestRegistrationSettings(t *testing.T) {
+	t.Setenv("CHATGPT2API_AUTH_KEY", "test-key")
+	cfg, err := Load(filepath.Join(t.TempDir(), "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settings := cfg.Registration.Normalized(); settings.Enabled || settings.MinReadyAccounts != 5 || settings.AccountCapacity != 25 {
+		t.Fatalf("defaults = %+v", settings)
+	}
+	if _, err := cfg.UpdateRegistration(map[string]any{"enabled": true}); err == nil {
+		t.Fatal("enabling without base_url and api_key accepted")
+	}
+	if _, err := cfg.UpdateRegistration(map[string]any{"base_url": "http://user:pw@c:8765"}); err == nil {
+		t.Fatal("credentials in base_url accepted")
+	}
+	settings, err := cfg.UpdateRegistration(map[string]any{"base_url": "http://c:8765/", "api_key": "secret", "enabled": true, "min_ready_accounts": float64(200)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !settings.DemandEnabled || !settings.PatrolEnabled || settings.BaseURL != "http://c:8765" || settings.MinReadyAccounts != 100 {
+		t.Fatalf("legacy enabled should toggle both switches: %+v", settings)
+	}
+	// 密钥留空保留原值；公开设置不含密钥
+	settings, err = cfg.UpdateRegistration(map[string]any{"api_key": "", "patrol_enabled": false})
+	if err != nil || settings.APIKey != "secret" || settings.PatrolEnabled || !settings.DemandEnabled {
+		t.Fatalf("partial update = %+v, %v", settings, err)
+	}
+	public := cfg.Public()["registration"].(RegistrationSettings)
+	if public.APIKey != "" || !public.HasAPIKey {
+		t.Fatalf("public settings leaked the key: %+v", public)
+	}
+}

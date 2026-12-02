@@ -2164,6 +2164,12 @@ button.nav-item {
   overflow-wrap: anywhere;
 }
 
+/* 多行提示：对话额度逐项换行展示 */
+.quota-tip::before {
+  white-space: pre-line;
+  text-align: left;
+}
+
 /* 同一设置分组内的小节标题（区块标题 14px） */
 .settings-subtitle {
   margin-top: var(--space-6);

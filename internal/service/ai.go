@@ -647,6 +647,31 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 
 func (s *AIService) IsImageModel(model string) bool { return model == s.config.ImageModelName }
 
+// ResumeImage 对已超时但有会话号的生图结果继续轮询 timeout，取到后下载保存。
+func (s *AIService) ResumeImage(ctx context.Context, email string, conversationID string, timeout time.Duration, baseURL string, prompt string) (ImageResult, error) {
+	account, err := s.accounts.repo.AccountByEmail(ctx, email)
+	if err != nil {
+		return ImageResult{}, fmt.Errorf("原账号不可用：%w", err)
+	}
+	client := chatgpt.NewOpenAIBackendAPI(account.AccessToken, s.proxy.AccountProxy(account), s.proxy, s.config).WithAccountID(account.AccountID)
+	ids, err := client.PollImagesFor(ctx, conversationID, timeout)
+	if err != nil {
+		return ImageResult{}, fmt.Errorf("继续等待 %.0f 秒后仍未找到图片结果：%w", timeout.Seconds(), err)
+	}
+	data, err := client.Download(ctx, conversationID, ids[0])
+	if err != nil {
+		return ImageResult{}, err
+	}
+	if s.config.BaseURL != "" {
+		baseURL = s.config.BaseURL
+	}
+	stored, err := s.images.Save(ctx, data, baseURL)
+	if err != nil {
+		return ImageResult{}, err
+	}
+	return ImageResult{B64: base64.StdEncoding.EncodeToString(data), URL: stored.URL, RevisedPrompt: prompt}, nil
+}
+
 func newImageError(err error) *ImageError {
 	var imageErr *ImageError
 	if errors.As(err, &imageErr) {

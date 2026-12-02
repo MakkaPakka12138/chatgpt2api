@@ -635,6 +635,57 @@ func (s *AccountService) uploadReserved(email string) int {
 	return s.uploadReservations[email]
 }
 
+// ImageCapacity 是当前可生图账号的容量汇总。
+type ImageCapacity struct {
+	EligibleAccounts int `json:"eligible_accounts"`
+	ReadyAccounts    int `json:"ready_accounts"`
+	RemainingTotal   int `json:"remaining_total"`
+	Inflight         int `json:"inflight"`
+	FreeSlots        int `json:"free_slots"`
+}
+
+// ImageCapacitySnapshot 统计能处理本次参考图的可用账号。requireUpload 且没有具体参考图时，
+// 按能上传 4 张新参考图估算（空闲储备）；ready 表示剩余额度不少于 minQuota。
+func (s *AccountService) ImageCapacitySnapshot(ctx context.Context, routes []string, plans []string, digests []string, minQuota int, requireUpload bool) (ImageCapacity, error) {
+	if len(routes) == 0 {
+		routes = []string{"web"}
+	}
+	candidates, err := s.repo.ImageCandidates(ctx, routes, plans, nil, false)
+	if err != nil {
+		return ImageCapacity{}, err
+	}
+	now := time.Now()
+	concurrency := max(1, s.proxy.config.Image.AccountConcurrency)
+	selection := ImageSelection{Routes: routes, Plans: plans, Digests: digests}
+	result := ImageCapacity{}
+	for _, account := range candidates {
+		if requireUpload && len(digests) == 0 && needsWebUpload(account, routes) {
+			if _, blocked := uploadBlocked(account, now); blocked {
+				continue
+			}
+			if remaining := uploadRemaining(account, now); remaining != nil && *remaining < 4 {
+				continue
+			}
+		}
+		if !s.canUploadReferences(account, selection, now) {
+			continue
+		}
+		result.EligibleAccounts++
+		if account.Quota >= minQuota {
+			result.ReadyAccounts++
+		}
+		result.RemainingTotal += account.Quota
+		result.Inflight += account.ImageInflight
+		result.FreeSlots += max(0, min(account.Quota, concurrency)-account.ImageInflight)
+	}
+	return result, nil
+}
+
+// AccountByRegistration 找到托管注册导入的账号。
+func (s *AccountService) AccountByRegistration(ctx context.Context, requestID string) (repository.Account, error) {
+	return s.repo.AccountByRegistration(ctx, requestID)
+}
+
 // References 返回账号级参考图上传缓存。
 func (s *AccountService) References() *ReferenceCache { return s.refs }
 
@@ -836,6 +887,10 @@ func (s *AccountService) remoteInfo(ctx context.Context, token string) (reposito
 	}
 	item.LastError = nil
 	values := map[string]any{"quota": item.Quota, "remaining": item.Remaining, "reset_after": item.ResetAfter, "status": item.Status, "last_error": nil, "upload_remaining": nil, "upload_reset_at": limits.UploadResetAt}
+	// map 更新不会经过 GORM 的 JSON 序列化器，先编码再写入
+	if encoded, err := json.Marshal(limits.Items); err == nil && limits.Items != nil {
+		values["limits_progress"] = string(encoded)
+	}
 	// 已知上传余量要扣除仍在进行中的预占，避免刷新把正在用掉的额度加回来。
 	if limits.UploadRemaining != nil {
 		values["upload_remaining"] = max(0, *limits.UploadRemaining-s.uploadReserved(email))
@@ -1000,6 +1055,12 @@ func mergeImportedAccount(current repository.Account, incoming repository.Accoun
 	}
 	if incoming.UploadBlockedUntil == nil {
 		incoming.UploadBlockedUntil, incoming.UploadLastError = current.UploadBlockedUntil, current.UploadLastError
+	}
+	if incoming.RegistrationRequestID == nil {
+		incoming.RegistrationRequestID = current.RegistrationRequestID
+	}
+	if incoming.LimitsProgress == nil {
+		incoming.LimitsProgress = current.LimitsProgress
 	}
 	// 重新导入隔离账号时放回号池（隔离字段保持为空），随后的刷新会验证状态。
 	incoming.ID = current.ID

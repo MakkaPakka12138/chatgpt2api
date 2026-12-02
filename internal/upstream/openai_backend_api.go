@@ -87,6 +87,8 @@ type Limits struct {
 	ImageResetAfter string
 	UploadRemaining *int
 	UploadResetAt   *string
+	// Items 是上游返回的全部额度项（对话、生图、上传等）
+	Items []map[string]any
 }
 
 // WithUploader 使用服务层提供的上传实现（缓存、额度预占）。
@@ -172,7 +174,7 @@ func (u *OpenAIBackendAPI) Limits(ctx context.Context) (Limits, error) {
 var uploadLimitFeatures = map[string]bool{"file_upload": true, "file_uploads": true, "uploads": true, "file_upload_limit": true}
 
 func parseLimits(items []map[string]any, now time.Time) Limits {
-	result := Limits{}
+	result := Limits{Items: items}
 	imageFound, uploadFound := false, false
 	for _, item := range items {
 		feature, _ := item["feature_name"].(string)

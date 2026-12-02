@@ -42,6 +42,13 @@ func main() {
 	referenceCleanup := service.NewReferenceCleanup(repo, accountService, proxyService)
 	aiService.SetCleanup(referenceCleanup)
 	poolStatus := service.NewPoolStatusService(repo, cfg)
+	imageAPITasks := service.NewImageAPITaskService(repo, aiService, accountService, logService, cfg)
+	accountSupply := service.NewAccountSupplyService(repo, accountService, cfg)
+	imageAPITasks.SetSupply(accountSupply)
+	accountSupply.SetDemand(imageAPITasks.DemandSnapshot)
+	if err := imageAPITasks.Load(context.Background()); err != nil {
+		log.Fatal(err)
+	}
 	audioService := service.NewAudioService(accountService, logService, proxyService, cfg)
 	authService := service.NewAuthService(repo, cfg.APIKey)
 	taskService := service.NewTaskService(repo, aiService, cfg)
@@ -60,7 +67,9 @@ func main() {
 	taskHandler.RegisterRoutes(api)
 	admin := engine.Group("/api", identity, handler.Admin)
 	handler.NewAccountHandler(accountService, proxyPool).RegisterRoutes(admin)
-	handler.NewProxyPoolHandler(proxyPool, accountService, poolStatus, proxyService).RegisterRoutes(admin)
+	handler.NewProxyPoolHandler(proxyPool, accountService, poolStatus, proxyService).SetSupply(accountSupply).RegisterRoutes(admin)
+	handler.NewRegistrationHandler(cfg, accountSupply).RegisterRoutes(admin)
+	handler.NewImageAPITaskHandler(imageAPITasks).RegisterRoutes(api)
 	authHandler.RegisterRoutes(admin)
 	systemHandler.RegisterRoutes(admin)
 	handler.NewOAuthHandler(service.NewOAuthService(proxyService), accountService).RegisterRoutes(admin)
@@ -81,6 +90,8 @@ func main() {
 	go proxyPool.Run(ctx)
 	go referenceCleanup.Run(ctx)
 	go poolStatus.Run(ctx)
+	go imageAPITasks.Run(ctx)
+	go accountSupply.Run(ctx)
 	server := &http.Server{Addr: net.JoinHostPort(cfg.Bind, cfg.Port), Handler: engine, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()

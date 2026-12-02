@@ -1119,6 +1119,27 @@ Alpine.data("accounts", () => {
       return { text: fmtNumber(item.upload_remaining), tone: item.upload_remaining < 20 ? "text-warning" : "", tip: item.upload_reset_at ? `恢复时间 ${fmtTime(item.upload_reset_at)}` : "已知剩余上传次数" };
     },
 
+    /** 对话额度：从 limits_progress 识别对话/模型类额度（生图、上传等工具额度另行统计）。 */
+    conversationLimits(item) {
+      return (item.limits_progress ?? []).flatMap((limit) => {
+        const feature = typeof limit?.feature_name === "string" ? limit.feature_name.trim() : "";
+        const isConversation = feature.toLowerCase() === "reason" || /^(?:(?:chat|text|message|conversation)(?:[-_]|s?$)|(?:chatgpt|gpt|o[1-9])(?:[-_\d]|$))/i.test(feature);
+        if (!isConversation || /image|dall[-_]?e|upload|file|research|audio|tts|voice|video|sora/i.test(feature)) return [];
+        const expired = Boolean(limit.reset_after) && !serverTime(limit.reset_after).isAfter(dayjs());
+        const remaining = !expired && typeof limit.remaining === "number" && limit.remaining >= 0 ? limit.remaining : null;
+        return [{ feature, label: feature.toLowerCase() === "reason" ? "思考对话" : feature, remaining, expired, reset: limit.reset_after }];
+      });
+    },
+
+    conversationQuota(item) {
+      const limits = this.conversationLimits(item);
+      const first = limits.find((limit) => limit.remaining > 0) ?? limits.find((limit) => limit.remaining !== null) ?? limits[0];
+      if (!first) return { text: "未知", tone: "text-subtle", tip: "暂无可识别的对话次数" };
+      const text = (limit) => limit.expired ? "待刷新" : limit.remaining === null ? "未知" : `${fmtNumber(limit.remaining)} 次`;
+      const tip = limits.map((limit) => `${limit.label}：${text(limit)}${limit.reset && !limit.expired ? `（${fmtTime(limit.reset)} 恢复）` : ""}`).join("\n");
+      return { text: `${text(first)}${limits.length > 1 ? ` +${limits.length - 1}` : ""}`, tone: first.remaining === 0 ? "text-warning" : first.remaining === null ? "text-subtle" : "", tip };
+    },
+
     proxyText(item) {
       const assignment = item.proxy_assignment;
       if (!assignment) return item.proxy ? "专属代理" : "统一代理";
@@ -1848,6 +1869,7 @@ const SETTING_TABS = [
   { key: "storage", label: "图片存储", fields: ["image_storage"] },
   { key: "proxy", label: "网络代理", fields: ["proxy", "upstream_resilience"] },
   { key: "pool", label: "代理池", fields: [] },
+  { key: "registration", label: "账号储备", fields: [] },
   { key: "clearance", label: "FlareSolverr", fields: ["proxy_runtime"] },
 ];
 
@@ -1890,11 +1912,71 @@ Alpine.data("settings", () => ({
   node: { open: false, id: "", name: "", url: "", enabled: true, max_concurrency: 2, has_credentials: false },
   failover: null,
 
+  registration: null,
+  supply: {},
+  supplyConnection: "",
+  orderLabels: { submitting: "待提交", running: "注册中", validating: "入池验证中", success: "已入池", failed: "失败", cancelled: "未提交，已取消" },
+  registrationNumbers: [
+    { key: "min_ready_accounts", label: "最低可用账号数", desc: "巡查补号的目标储备；设为 0 时巡查补号不再注册（0–100）。", unit: "个" },
+    { key: "min_ready_quota", label: "每号储备额度", desc: "账号至少剩余这么多张才计入可用储备（1–25）。", unit: "张" },
+    { key: "max_concurrency", label: "最大注册并发", desc: "同时进行的托管注册上限（1–20）。", unit: "个" },
+    { key: "generation_concurrency", label: "图片任务并发", desc: "/api/image-tasks 同时生成的任务数（1–16）。", unit: "个" },
+    { key: "account_capacity", label: "新账号预计额度", desc: "估算缺号时每个新账号能出的图片数，实际以刷新验证为准（1–1000）。", unit: "张" },
+    { key: "registration_seconds", label: "预计注册耗时", desc: "参与注册并发估算（1–900）。", unit: "秒" },
+    { key: "success_rate_percent", label: "预计注册成功率", desc: "参与注册并发估算（1–100）。", unit: "%" },
+    { key: "warmup_seconds", label: "储备补齐目标时间", desc: "希望在多长时间内补齐缺口（30–3600）。", unit: "秒" },
+    { key: "account_wait_seconds", label: "任务等待资源上限", desc: "排队任务等不到账号超过该时间即失败（30–7200）。", unit: "秒" },
+    { key: "failure_backoff_seconds", label: "连续失败后暂停", desc: "连续 3 次注册或入池验证失败后暂停新注册（10–3600）。", unit: "秒" },
+  ],
+
+  supplyTimer: null,
+
   init() {
     this.load();
     this.$watch("tab", (tab) => {
       if (tab === "pool") this.loadPool();
       if (tab === "proxy") this.loadFailover();
+      clearInterval(this.supplyTimer);
+      if (tab === "registration") {
+        this.loadRegistration(true);
+        this.supplyTimer = setInterval(() => document.hidden || this.loadRegistration(false), 5000);
+      }
+    });
+  },
+
+  destroy() {
+    clearInterval(this.supplyTimer);
+  },
+
+  /* ---------- 账号储备：独立保存，立即生效 ---------- */
+  async loadRegistration(withSettings) {
+    try {
+      const data = await api("/api/registration");
+      if (withSettings || !this.registration) this.registration = { ...data.settings, api_key: "" };
+      this.supply = data.status;
+    } catch (error) {
+      if (withSettings) toast(error.message);
+    }
+  },
+
+  saveRegistration() {
+    this.run("registration-save", async () => {
+      const data = await api("/api/registration/settings", { method: "POST", body: this.registration });
+      this.registration = { ...data.settings, api_key: "" };
+      this.supply = data.status;
+      this.supplyConnection = "";
+      toast("账号储备设置已保存", "info");
+    });
+  },
+
+  checkRegistration() {
+    this.run("registration-check", async () => {
+      try {
+        const result = await api("/api/registration/connection");
+        this.supplyConnection = { ok: true, text: `连接正常 · 邮箱来源 ${result.mail_source ?? "—"} · 注册中 ${result.active_registrations ?? 0} · ${result.proxy_source_configured ? "已配置代理 API" : "未配置代理 API"}` };
+      } catch (error) {
+        this.supplyConnection = { ok: false, text: error.message };
+      }
     });
   },
 

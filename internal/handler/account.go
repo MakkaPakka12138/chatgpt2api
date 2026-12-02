@@ -213,7 +213,7 @@ func accountFromRequest(r AccountRequest) repository.Account {
 }
 
 func toAccountResponse(item repository.Account) AccountResponse {
-	return AccountResponse{AccountRequest: AccountRequest{AccessToken: item.AccessToken, RefreshToken: item.RefreshToken, IDToken: item.IDToken, Email: item.Email, UserID: item.UserID, AccountID: item.AccountID, Type: item.Type, IsCodex: item.IsCodex, Status: item.Status, Quota: item.Quota, Proxy: item.Proxy, Remaining: item.Remaining, ResetAfter: item.ResetAfter, Success: item.Success, Fail: item.Fail, LastUsedAt: item.LastUsedAt, LastRefreshAt: item.LastRefreshAt, LastError: item.LastError, CreatedAt: item.CreatedAt}, ImageInflight: item.ImageInflight, UploadRemaining: item.UploadRemaining, UploadResetAt: item.UploadResetAt, UploadBlockedUntil: item.UploadBlockedUntil, UploadLastError: item.UploadLastError}
+	return AccountResponse{AccountRequest: AccountRequest{AccessToken: item.AccessToken, RefreshToken: item.RefreshToken, IDToken: item.IDToken, Email: item.Email, UserID: item.UserID, AccountID: item.AccountID, Type: item.Type, IsCodex: item.IsCodex, Status: item.Status, Quota: item.Quota, Proxy: item.Proxy, Remaining: item.Remaining, ResetAfter: item.ResetAfter, Success: item.Success, Fail: item.Fail, LastUsedAt: item.LastUsedAt, LastRefreshAt: item.LastRefreshAt, LastError: item.LastError, CreatedAt: item.CreatedAt}, ImageInflight: item.ImageInflight, UploadRemaining: item.UploadRemaining, UploadResetAt: item.UploadResetAt, UploadBlockedUntil: item.UploadBlockedUntil, UploadLastError: item.UploadLastError, LimitsProgress: item.LimitsProgress}
 }
 
 func intQuery(value string, fallback int) int {
@@ -253,12 +253,13 @@ type AccountRequest struct {
 // AccountResponse is the account representation returned by the API.
 type AccountResponse struct {
 	AccountRequest
-	ImageInflight      int            `json:"image_inflight"`
-	UploadRemaining    *int           `json:"upload_remaining"`
-	UploadResetAt      *string        `json:"upload_reset_at"`
-	UploadBlockedUntil *string        `json:"upload_blocked_until"`
-	UploadLastError    *string        `json:"upload_last_error"`
-	ProxyAssignment    map[string]any `json:"proxy_assignment,omitempty"`
+	ImageInflight      int              `json:"image_inflight"`
+	UploadRemaining    *int             `json:"upload_remaining"`
+	UploadResetAt      *string          `json:"upload_reset_at"`
+	UploadBlockedUntil *string          `json:"upload_blocked_until"`
+	UploadLastError    *string          `json:"upload_last_error"`
+	LimitsProgress     []map[string]any `json:"limits_progress"`
+	ProxyAssignment    map[string]any   `json:"proxy_assignment,omitempty"`
 }
 
 // DeleteAccountsRequest contains the access tokens of accounts to remove.

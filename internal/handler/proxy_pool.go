@@ -12,6 +12,7 @@ type ProxyPoolHandler struct {
 	accounts *service.AccountService
 	status   *service.PoolStatusService
 	proxy    *service.ProxyService
+	supply   *service.AccountSupplyService
 }
 
 func NewProxyPoolHandler(pool *service.ProxyPoolService, accounts *service.AccountService, status *service.PoolStatusService, proxy *service.ProxyService) *ProxyPoolHandler {
@@ -88,10 +89,19 @@ func (h *ProxyPoolHandler) checkNode(c *gin.Context) {
 	h.view(c)
 }
 
-// poolStatus 只读缓存的号池汇总，不访问上游。
+// poolStatus 只读缓存的号池汇总，不访问上游；附带账号储备补号状态。
 func (h *ProxyPoolHandler) poolStatus(c *gin.Context) {
 	result, err := h.status.Get(c.Request.Context())
+	if err == nil && h.supply != nil {
+		result["registration_supply"] = h.supply.Status(c.Request.Context())
+	}
 	writeResult(c, result, err)
+}
+
+// SetSupply 让号池状态接口附带补号状态。
+func (h *ProxyPoolHandler) SetSupply(supply *service.AccountSupplyService) *ProxyPoolHandler {
+	h.supply = supply
+	return h
 }
 
 func (h *ProxyPoolHandler) runtime(c *gin.Context) {

@@ -102,7 +102,14 @@ jq length /tmp/accounts-import.json
 
 用户密钥需在“密钥”页重新创建；代理池节点、调度模式、网络重试与备用代理在“设置”页重新配置。
 
-## 7. 如需回滚
+## 7. 恢复与 OpenAI Control、注册服务的联动
+
+见 [three-service-integration.md](three-service-integration.md)：
+
+- 在“密钥”页为 OpenAI Control 创建访问密钥，并更新 OpenAI Control 里 B 的访问密钥；接口地址 `/api/image-tasks` 与原来一致。
+- 在“设置 → 账号储备”重新填写注册服务地址和密钥，检查连接后再打开补号开关。原 `data/registration_orders.json`、`image_tasks.json` 不迁移；升级前先确认原服务没有进行中的托管注册和排队任务（或在 OpenAI Control 侧暂停提交），避免切换时丢失。
+
+## 8. 如需回滚
 
 原数据未被改动，直接换回旧镜像即可。在部署目录新建 `compose.rollback.yml`（替换为第 4 步记录的标签）：
 

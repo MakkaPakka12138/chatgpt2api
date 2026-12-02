@@ -1,0 +1,355 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/basketikun/chatgpt2api/internal/config"
+	"github.com/basketikun/chatgpt2api/internal/repository"
+	"github.com/google/uuid"
+)
+
+// Demand 是图片任务对账号额度的需求。
+type Demand struct {
+	PendingImages    int
+	ImageRate        float64
+	ReferenceDigests []string
+}
+
+const (
+	orderSubmitting = "submitting"
+	orderRunning    = "running"
+	orderValidating = "validating"
+	orderSuccess    = "success"
+	orderFailed     = "failed"
+	orderCancelled  = "cancelled"
+)
+
+func orderActive(status string) bool {
+	return status == orderSubmitting || status == orderRunning || status == orderValidating
+}
+
+// AccountSupplyService 按需求向注册服务（C）申请托管注册，拉取凭证验证后入池。
+// 本服务是补号策略的唯一决策方；请求号幂等，网络不确定时只查询或用同一请求号
+// 重新提交，不会创建替代请求。
+type AccountSupplyService struct {
+	repo     *repository.Repository
+	accounts *AccountService
+	config   *config.Config
+	demand   func() Demand
+	client   *http.Client
+	wake     chan struct{}
+	mu       sync.Mutex
+	failures int
+	backoff  time.Time
+	lastErr  string
+	state    map[string]any
+	now      func() time.Time
+}
+
+func NewAccountSupplyService(repo *repository.Repository, accounts *AccountService, cfg *config.Config) *AccountSupplyService {
+	// 与注册服务直连，不使用系统代理环境变量
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	return &AccountSupplyService{repo: repo, accounts: accounts, config: cfg, demand: func() Demand { return Demand{} }, client: &http.Client{Transport: transport, Timeout: 15 * time.Second}, wake: make(chan struct{}, 1), state: map[string]any{}, now: time.Now}
+}
+
+// SetDemand 接入图片任务的需求快照。
+func (s *AccountSupplyService) SetDemand(demand func() Demand) { s.demand = demand }
+
+func (s *AccountSupplyService) Wake() {
+	if s == nil {
+		return
+	}
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Status 返回补号状态与最近 20 条注册记录，不含服务密钥。
+func (s *AccountSupplyService) Status(ctx context.Context) map[string]any {
+	orders, _ := s.repo.RegistrationOrders(ctx)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	result := map[string]any{}
+	for key, value := range s.state {
+		result[key] = value
+	}
+	inflight := 0
+	for _, order := range orders {
+		if orderActive(order.Status) {
+			inflight++
+		}
+	}
+	if len(orders) > 20 {
+		orders = orders[len(orders)-20:]
+	}
+	result["last_error"], result["backoff_until"], result["registration_inflight"], result["registrations"] = s.lastErr, 0.0, inflight, orders
+	if !s.backoff.IsZero() {
+		result["backoff_until"] = float64(s.backoff.Unix())
+	}
+	return result
+}
+
+func (s *AccountSupplyService) Run(ctx context.Context) {
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+	for {
+		if err := s.tick(ctx); err != nil && ctx.Err() == nil {
+			s.mu.Lock()
+			s.lastErr = redactDiagnostic(err.Error(), 500)
+			s.mu.Unlock()
+			log.Printf(`{"event":"account_supply_tick_failed"}`)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-s.wake:
+		}
+	}
+}
+
+type registrationResult struct {
+	RequestID string         `json:"request_id"`
+	Status    string         `json:"status"`
+	RunID     any            `json:"run_id"`
+	Error     any            `json:"error"`
+	Account   map[string]any `json:"account"`
+}
+
+// request 调用注册服务：返回 nil 表示 429（稍后再试）。
+func (s *AccountSupplyService) request(ctx context.Context, settings config.RegistrationSettings, order repository.RegistrationOrder, method string) (*registrationResult, error) {
+	var body io.Reader
+	target := order.BaseURL + "/api/integration/registrations/" + order.RequestID
+	if method == http.MethodPost {
+		data, _ := json.Marshal(map[string]any{"request_id": order.RequestID, "want_refresh_token": settings.WantRefreshToken})
+		body, target = bytes.NewReader(data), order.BaseURL+"/api/integration/registrations"
+	}
+	request, err := http.NewRequestWithContext(ctx, method, target, body)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Authorization", "Bearer "+settings.APIKey)
+	if method == http.MethodPost {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	response, err := s.client.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	switch {
+	case response.StatusCode == http.StatusTooManyRequests:
+		return nil, nil
+	case response.StatusCode == http.StatusNotFound && method == http.MethodGet:
+		// 网络结果不确定后用同一个请求号重新提交，绝不换新请求号
+		if settings.Enabled {
+			return s.request(ctx, settings, order, http.MethodPost)
+		}
+		return &registrationResult{RequestID: order.RequestID, Status: "not_submitted"}, nil
+	case response.StatusCode >= 400:
+		return nil, fmt.Errorf("注册服务返回 HTTP %d，请检查连接、邮箱来源及服务密钥", response.StatusCode)
+	}
+	var result registrationResult
+	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
+		return nil, err
+	}
+	if result.RequestID != order.RequestID {
+		return nil, errors.New("注册服务返回了不匹配的 request_id")
+	}
+	return &result, nil
+}
+
+func (s *AccountSupplyService) finish(order *repository.RegistrationOrder, message string) {
+	order.UpdatedAt = float64(s.now().Unix())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if message != "" {
+		order.Status, order.Error = orderFailed, redactDiagnostic(message, 500)
+		s.failures++
+		s.lastErr = order.Error
+		return
+	}
+	order.Status, order.Error = orderSuccess, ""
+	s.failures, s.lastErr = 0, ""
+}
+
+func (s *AccountSupplyService) reconcile(ctx context.Context, settings config.RegistrationSettings, order *repository.RegistrationOrder) error {
+	method := http.MethodGet
+	if order.Status == orderSubmitting && settings.Enabled {
+		method = http.MethodPost
+	}
+	result, err := s.request(ctx, settings, *order, method)
+	if err != nil || result == nil {
+		return err
+	}
+	if result.Status == "not_submitted" {
+		order.Status, order.UpdatedAt = orderCancelled, float64(s.now().Unix())
+		return nil
+	}
+	order.Status, order.UpdatedAt = orderRunning, float64(s.now().Unix())
+	if result.RunID != nil {
+		order.RunID = fmt.Sprint(result.RunID)
+	}
+	switch result.Status {
+	case "failed":
+		message := "注册失败"
+		if result.Error != nil {
+			message = fmt.Sprint(result.Error)
+		}
+		s.finish(order, message)
+	case "done":
+		token, _ := result.Account["access_token"].(string)
+		if token == "" {
+			// POST 不返回凭证，下一次 GET 才拉取
+			order.Status = orderValidating
+			return nil
+		}
+		if _, err := s.accounts.AccountByRegistration(ctx, order.RequestID); errors.Is(err, repository.ErrNotFound) {
+			requestID := order.RequestID
+			refresh, _ := result.Account["refresh_token"].(string)
+			idToken, _ := result.Account["id_token"].(string)
+			if _, _, _, _, err := s.accounts.Add(ctx, []repository.Account{{AccessToken: token, RefreshToken: refresh, IDToken: idToken, RegistrationRequestID: &requestID}}); err != nil {
+				return err
+			}
+		}
+		account, err := s.accounts.AccountByRegistration(ctx, order.RequestID)
+		if err == nil && account.QuarantinedAt == nil && account.Status == repository.StatusNormal && account.Quota > 0 {
+			s.finish(order, "")
+			return nil
+		}
+		if err == nil && account.Status != repository.StatusNormal {
+			s.accounts.Refresh(ctx, []string{account.AccessToken})
+		}
+		order.Status = orderValidating
+		if s.now().Sub(time.Unix(int64(order.CreatedAt), 0)) >= time.Duration(settings.AccountWaitSeconds)*time.Second {
+			s.finish(order, "新账号未通过生图额度验证")
+		}
+	}
+	return nil
+}
+
+func (s *AccountSupplyService) tick(ctx context.Context) error {
+	settings := s.config.Registration.Normalized()
+	demand := s.demand()
+	orders, err := s.repo.RegistrationOrders(ctx)
+	if err != nil {
+		return err
+	}
+	// 已被注册服务接受的请求即使暂停自动补号也继续对账入池
+	for index := range orders {
+		if !orderActive(orders[index].Status) {
+			continue
+		}
+		if err := s.reconcile(ctx, settings, &orders[index]); err != nil {
+			s.mu.Lock()
+			s.lastErr = redactDiagnostic(err.Error(), 500, settings.APIKey)
+			s.mu.Unlock()
+		}
+		s.repo.SaveRegistrationOrder(ctx, orders[index])
+	}
+	pool, err := s.accounts.ImageCapacitySnapshot(ctx, []string{"web"}, nil, demand.ReferenceDigests, settings.MinReadyQuota, true)
+	if err != nil {
+		return err
+	}
+	pending := 0
+	for _, order := range orders {
+		if orderActive(order.Status) {
+			pending++
+		}
+	}
+	capacity := float64(settings.AccountCapacity)
+	// 巡查补号：补足最低可用账号数及储备额度；按需补号：只看待生成图片缺多少额度
+	patrolRequired := max(max(0, settings.MinReadyAccounts-pool.ReadyAccounts), int(math.Ceil(float64(max(0, settings.MinReadyAccounts*settings.MinReadyQuota-pool.RemainingTotal))/capacity)))
+	demandRequired := int(math.Ceil(float64(max(0, demand.PendingImages-pool.RemainingTotal)) / capacity))
+	required := 0
+	if settings.PatrolEnabled {
+		required = patrolRequired
+	}
+	if settings.DemandEnabled {
+		required = max(required, demandRequired)
+	}
+	deficit := max(0, required-pending)
+	probability := float64(settings.SuccessRatePercent) / 100
+	steady := int(math.Ceil(demand.ImageRate * float64(settings.RegistrationSeconds) / (capacity * probability)))
+	warmup := int(math.Ceil(float64(required*settings.RegistrationSeconds) / (probability * float64(settings.WarmupSeconds))))
+	concurrency := min(settings.MaxConcurrency, required, max(steady, warmup))
+	now := s.now()
+	s.mu.Lock()
+	if s.failures >= 3 {
+		s.backoff = now.Add(time.Duration(settings.FailureBackoffSeconds) * time.Second)
+		s.failures = 0
+	}
+	backingOff := now.Before(s.backoff)
+	s.state = map[string]any{"enabled": settings.Enabled, "minimum": settings.MinReadyAccounts, "patrol_enabled": settings.PatrolEnabled, "demand_enabled": settings.DemandEnabled, "patrol_required": patrolRequired, "demand_required": demandRequired, "ready_accounts": pool.ReadyAccounts, "remaining_images": pool.RemainingTotal, "pending_images": demand.PendingImages, "registration_inflight": pending, "needed_accounts": deficit, "target_concurrency": concurrency, "updated_at": float64(now.Unix())}
+	s.mu.Unlock()
+	if settings.Enabled && settings.BaseURL != "" && settings.APIKey != "" && !backingOff {
+		for range min(deficit, max(0, concurrency-pending)) {
+			order := repository.RegistrationOrder{RequestID: strings.ReplaceAll(uuid.NewString(), "-", ""), BaseURL: settings.BaseURL, Status: orderSubmitting, CreatedAt: float64(now.Unix()), UpdatedAt: float64(now.Unix())}
+			if err := s.repo.SaveRegistrationOrder(ctx, order); err != nil {
+				return err
+			}
+		}
+	}
+	// 只保留最近 100 条已结束记录；活跃请求超时后也不丢弃
+	finished := []string{}
+	for _, order := range orders {
+		if !orderActive(order.Status) {
+			finished = append(finished, order.RequestID)
+		}
+	}
+	if len(finished) > 100 {
+		return s.repo.DeleteRegistrationOrders(ctx, finished[:len(finished)-100])
+	}
+	return nil
+}
+
+// CheckConnection 用已保存的地址和密钥检查注册服务，不触发注册。
+func (s *AccountSupplyService) CheckConnection(ctx context.Context) (map[string]any, error) {
+	settings := s.config.Registration.Normalized()
+	if settings.BaseURL == "" || settings.APIKey == "" {
+		return nil, errors.New("请先保存注册服务地址和服务密钥")
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, settings.BaseURL+"/api/integration/status", nil)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Authorization", "Bearer "+settings.APIKey)
+	response, err := s.client.Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("连接注册服务失败：%s", redactDiagnostic(err.Error(), 200, settings.APIKey))
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("注册服务返回 HTTP %d", response.StatusCode)
+	}
+	result := map[string]any{}
+	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// InflightRegistrations 返回仍在进行中的托管注册数。
+func (s *AccountSupplyService) InflightRegistrations(ctx context.Context) int {
+	orders, _ := s.repo.RegistrationOrders(ctx)
+	count := 0
+	for _, order := range orders {
+		if orderActive(order.Status) {
+			count++
+		}
+	}
+	return count
+}

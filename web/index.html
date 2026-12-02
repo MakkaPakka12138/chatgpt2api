@@ -575,6 +575,7 @@
                     <tr>
                       <th class="col-check"><input type="checkbox" class="checkbox checkbox-sm" aria-label="全选当前页" :checked="allSelected" @change="selected = $event.target.checked ? items.map((item) => item.access_token) : []"></th>
                       <th>邮箱</th><th class="text-center">类型</th><th class="text-center">线路</th><th class="text-center">状态</th><th class="text-center">额度</th>
+                      <th class="text-center"><span class="row row-xs row-center">对话额度<span class="tooltip tooltip-bottom field-help" data-tip="上游返回的对话/模型次数，与生图额度独立；未识别到时显示未知"><ui-icon name="info" class="icon-sm"></ui-icon></span></span></th>
                       <th class="text-center"><span class="row row-xs row-center">上传额度<span class="tooltip tooltip-bottom field-help" data-tip="网页端文件上传余量，与生图额度分开；新参考图优先使用余量不少于 20 的账号"><ui-icon name="info" class="icon-sm"></ui-icon></span></span></th>
                       <th class="text-center"><span class="row row-xs row-center">调用<span class="tooltip tooltip-bottom field-help" data-tip="进行中 / 成功 / 失败；空闲时进行中持续大于 0 说明有任务未正常结束"><ui-icon name="info" class="icon-sm"></ui-icon></span></span></th>
                       <th class="text-center">创建时间</th>
@@ -590,6 +591,7 @@
                         <td class="text-center"><span class="row row-xs row-center"><span class="badge badge-sm badge-soft" x-show="item.is_codex">Codex</span><span class="badge badge-sm badge-soft">Web</span></span></td>
                         <td class="text-center"><span class="badge badge-sm badge-soft" :class="statuses[item.status]" x-text="item.status"></span></td>
                         <td class="text-center nowrap"><span class="num" x-text="$num(Math.max(0, item.remaining))"></span> <span class="text-xs text-muted tooltip" :data-tip="$time(item.reset_after)" x-text="resetText(item.reset_after)"></span></td>
+                        <td class="text-center nowrap"><span class="num tooltip quota-tip" :class="conversationQuota(item).tone" :data-tip="conversationQuota(item).tip" x-text="conversationQuota(item).text"></span></td>
                         <td class="text-center nowrap"><span class="num tooltip" :class="upload(item).tone" :data-tip="upload(item).tip" x-text="upload(item).text"></span></td>
                         <td class="text-center num nowrap"><span :class="item.image_inflight ? 'text-warning text-strong' : 'text-subtle'" x-text="item.image_inflight"></span> / <span x-text="$num(item.success)"></span> / <span x-text="$num(item.fail)"></span></td>
                         <td class="text-center num text-muted nowrap" x-text="$time(item.created_at)"></td>
@@ -1659,6 +1661,73 @@
                   <span class="text-xs text-muted break-all" x-show="failover?.last_error" x-text="failover?.last_error"></span>
                 </div>
               </div>
+            </div>
+
+            <!-- 账号储备 -->
+            <div x-show="tab === 'registration'">
+              <div class="center-fill" x-show="!registration"><span class="loading loading-spinner loading-sm"></span></div>
+              <template x-if="registration">
+                <div class="vstack vstack-lg">
+                  <div class="row row-between row-wrap">
+                    <p class="setting-desc">接收 OpenAI Control 的图片任务，缺号时调度注册服务，验证通过后自动继续生图。本分组单独保存，保存后立即生效。</p>
+                    <div class="row">
+                      <button type="button" class="btn btn-sm" :disabled="busy" @click="checkRegistration()"><span class="loading loading-spinner loading-xs" x-show="busy === 'registration-check'"></span>检查已保存的连接</button>
+                      <button type="button" class="btn btn-sm btn-primary" :disabled="busy" @click="saveRegistration()"><span class="loading loading-spinner loading-xs" x-show="busy === 'registration-save'"></span>保存</button>
+                    </div>
+                  </div>
+                  <span class="text-xs" :class="supplyConnection.ok ? 'text-success' : 'text-danger'" x-show="supplyConnection" x-text="supplyConnection.text"></span>
+                  <div class="grid grid-4">
+                    <template x-for="[label, value] in [['可用储备', supply.ready_accounts], ['剩余额度（张）', supply.remaining_images], ['待生成（张）', supply.pending_images], ['注册中', supply.registration_inflight]]" :key="label">
+                      <div class="metric-tile"><div class="metric-label" x-text="label"></div><div class="metric-value" x-text="value ?? '—'"></div></div>
+                    </template>
+                  </div>
+                  <p class="text-muted" x-text="`当前预计还需 ${supply.needed_accounts ?? 0} 个账号，目标注册并发 ${supply.target_concurrency ?? 0}；按需补号需要 ${supply.demand_enabled ? (supply.demand_required ?? 0) : '已关闭'}，巡查补号需要 ${supply.patrol_enabled ? (supply.patrol_required ?? 0) : '已关闭'}。`"></p>
+                  <div role="alert" class="alert alert-soft alert-warning" x-show="supply.backoff_until && supply.backoff_until > Date.now() / 1000" x-cloak>
+                    <ui-icon name="triangle-alert"></ui-icon><span x-text="`连续注册失败，暂停至 ${$time((supply.backoff_until ?? 0) * 1000)}`"></span>
+                  </div>
+                  <span class="text-xs text-danger break-all" x-show="supply.last_error" x-text="supply.last_error"></span>
+
+                  <div>
+                    <div class="setting-row">
+                      <div class="setting-text"><div class="setting-name">按需补号</div><p class="setting-desc">待生成图片的额度不够时自动注册补号。</p></div>
+                      <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in onOff"><button type="button" class="tab" :class="{ 'tab-active': registration.demand_enabled === value }" @click="registration.demand_enabled = value" x-text="label"></button></template></div>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-text"><div class="setting-name">巡查补号</div><p class="setting-desc">可用账号低于最低可用账号数时补齐，与按需补号互不影响。</p></div>
+                      <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in onOff"><button type="button" class="tab" :class="{ 'tab-active': registration.patrol_enabled === value }" @click="registration.patrol_enabled = value" x-text="label"></button></template></div>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-text"><div class="setting-name">注册服务地址</div><p class="setting-desc">注册服务（C）的根地址，不要在地址里写凭据。</p></div>
+                      <input class="input input-sm" x-model="registration.base_url" placeholder="http://注册服务地址:8765">
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-text"><div class="setting-name">注册服务密钥</div><p class="setting-desc" x-text="registration.has_api_key ? '已设置，留空保持原值。' : '与注册服务的 REGISTRATION_SERVICE_KEY 一致。'"></p></div>
+                      <input type="password" class="input input-sm" x-model="registration.api_key" autocomplete="new-password" :placeholder="registration.has_api_key ? '已设置，留空保持' : ''">
+                    </div>
+                    <template x-for="item in registrationNumbers" :key="item.key">
+                      <div class="setting-row">
+                        <div class="setting-text"><div class="setting-name" x-text="item.label"></div><p class="setting-desc" x-text="item.desc"></p></div>
+                        <label class="input input-sm"><input type="number" x-model.number="registration[item.key]"><span class="text-subtle" x-text="item.unit"></span></label>
+                      </div>
+                    </template>
+                    <div class="setting-row">
+                      <div class="setting-text"><div class="setting-name">额外获取续期凭证</div><p class="setting-desc">注册时请求 refresh token，取决于注册服务的授权流程。</p></div>
+                      <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in onOff"><button type="button" class="tab" :class="{ 'tab-active': registration.want_refresh_token === value }" @click="registration.want_refresh_token = value" x-text="label"></button></template></div>
+                    </div>
+                  </div>
+
+                  <section class="vstack vstack-sm" x-show="supply.registrations?.length">
+                    <span class="text-strong">最近注册</span>
+                    <template x-for="item in [...(supply.registrations ?? [])].reverse().slice(0, 10)" :key="item.request_id">
+                      <div class="row row-between text-xs">
+                        <span class="mono" x-text="`${item.request_id.slice(0, 12)} · ${orderLabels[item.status] ?? item.status}`"></span>
+                        <span class="text-danger break-all" x-text="item.error ?? ''"></span>
+                        <span class="num text-muted" x-text="$time(item.updated_at * 1000)"></span>
+                      </div>
+                    </template>
+                  </section>
+                </div>
+              </template>
             </div>
 
             <!-- 代理池 -->

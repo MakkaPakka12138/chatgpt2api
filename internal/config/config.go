@@ -28,6 +28,7 @@ type Config struct {
 	Cache          CacheSettings   `yaml:"chat_completion_cache" json:"chat_completion_cache"`
 	Resilience     Resilience      `yaml:"upstream_resilience" json:"upstream_resilience"`
 	ProxyPool      ProxyPool       `yaml:"proxy_pool" json:"proxy_pool"`
+	Registration   Registration    `yaml:"registration" json:"-"`
 	MaxUploadMB    int64           `yaml:"max_upload_mb" json:"max_upload_mb"`
 	Port           string          `yaml:"-" json:"-"`
 	Bind           string          `yaml:"-" json:"-"`
@@ -75,6 +76,153 @@ type Resilience struct {
 type ProxyPool struct {
 	Enabled              bool `yaml:"enabled" json:"enabled"`
 	CheckIntervalSeconds int  `yaml:"check_interval_seconds" json:"check_interval_seconds"`
+}
+
+// Registration 是账号储备与注册服务（C）联动的策略。两个补号开关互相独立：
+// 按需补号看待生成图片缺多少额度，巡查补号把可用账号补到最低储备。
+type Registration struct {
+	BaseURL               string `yaml:"base_url" json:"base_url"`
+	APIKey                string `yaml:"api_key" json:"api_key"`
+	DemandEnabled         *bool  `yaml:"demand_enabled,omitempty" json:"demand_enabled"`
+	PatrolEnabled         *bool  `yaml:"patrol_enabled,omitempty" json:"patrol_enabled"`
+	LegacyEnabled         *bool  `yaml:"enabled,omitempty" json:"enabled"`
+	WantRefreshToken      bool   `yaml:"want_refresh_token" json:"want_refresh_token"`
+	MinReadyAccounts      *int   `yaml:"min_ready_accounts,omitempty" json:"min_ready_accounts"`
+	MinReadyQuota         *int   `yaml:"min_ready_quota,omitempty" json:"min_ready_quota"`
+	MaxConcurrency        *int   `yaml:"max_concurrency,omitempty" json:"max_concurrency"`
+	GenerationConcurrency *int   `yaml:"generation_concurrency,omitempty" json:"generation_concurrency"`
+	AccountCapacity       *int   `yaml:"account_capacity,omitempty" json:"account_capacity"`
+	RegistrationSeconds   *int   `yaml:"registration_seconds,omitempty" json:"registration_seconds"`
+	SuccessRatePercent    *int   `yaml:"success_rate_percent,omitempty" json:"success_rate_percent"`
+	WarmupSeconds         *int   `yaml:"warmup_seconds,omitempty" json:"warmup_seconds"`
+	AccountWaitSeconds    *int   `yaml:"account_wait_seconds,omitempty" json:"account_wait_seconds"`
+	FailureBackoffSeconds *int   `yaml:"failure_backoff_seconds,omitempty" json:"failure_backoff_seconds"`
+}
+
+// RegistrationSettings 是归一化后的注册联动设置。
+type RegistrationSettings struct {
+	BaseURL               string `json:"base_url"`
+	APIKey                string `json:"api_key"`
+	HasAPIKey             bool   `json:"has_api_key"`
+	Enabled               bool   `json:"enabled"`
+	DemandEnabled         bool   `json:"demand_enabled"`
+	PatrolEnabled         bool   `json:"patrol_enabled"`
+	WantRefreshToken      bool   `json:"want_refresh_token"`
+	MinReadyAccounts      int    `json:"min_ready_accounts"`
+	MinReadyQuota         int    `json:"min_ready_quota"`
+	MaxConcurrency        int    `json:"max_concurrency"`
+	GenerationConcurrency int    `json:"generation_concurrency"`
+	AccountCapacity       int    `json:"account_capacity"`
+	RegistrationSeconds   int    `json:"registration_seconds"`
+	SuccessRatePercent    int    `json:"success_rate_percent"`
+	WarmupSeconds         int    `json:"warmup_seconds"`
+	AccountWaitSeconds    int    `json:"account_wait_seconds"`
+	FailureBackoffSeconds int    `json:"failure_backoff_seconds"`
+}
+
+func clampSetting(value *int, fallback int, minimum int, maximum int) int {
+	if value == nil {
+		return fallback
+	}
+	return min(maximum, max(minimum, *value))
+}
+
+// Normalized 补齐默认值；旧配置只有 enabled 时两个补号开关都跟随它。
+func (r Registration) Normalized() RegistrationSettings {
+	legacy := r.LegacyEnabled != nil && *r.LegacyEnabled
+	result := RegistrationSettings{BaseURL: strings.TrimRight(strings.TrimSpace(r.BaseURL), "/"), APIKey: strings.TrimSpace(r.APIKey), DemandEnabled: legacy, PatrolEnabled: legacy, WantRefreshToken: r.WantRefreshToken}
+	if r.DemandEnabled != nil {
+		result.DemandEnabled = *r.DemandEnabled
+	}
+	if r.PatrolEnabled != nil {
+		result.PatrolEnabled = *r.PatrolEnabled
+	}
+	result.Enabled = result.DemandEnabled || result.PatrolEnabled
+	result.HasAPIKey = result.APIKey != ""
+	result.MinReadyAccounts = clampSetting(r.MinReadyAccounts, 5, 0, 100)
+	result.MinReadyQuota = clampSetting(r.MinReadyQuota, 3, 1, 25)
+	result.MaxConcurrency = clampSetting(r.MaxConcurrency, 3, 1, 20)
+	result.GenerationConcurrency = clampSetting(r.GenerationConcurrency, 3, 1, 16)
+	result.AccountCapacity = clampSetting(r.AccountCapacity, 25, 1, 1000)
+	result.RegistrationSeconds = clampSetting(r.RegistrationSeconds, 90, 1, 900)
+	result.SuccessRatePercent = clampSetting(r.SuccessRatePercent, 80, 1, 100)
+	result.WarmupSeconds = clampSetting(r.WarmupSeconds, 300, 30, 3600)
+	result.AccountWaitSeconds = clampSetting(r.AccountWaitSeconds, 900, 30, 7200)
+	result.FailureBackoffSeconds = clampSetting(r.FailureBackoffSeconds, 300, 10, 3600)
+	return result
+}
+
+// Public 返回不含服务密钥的设置。
+func (s RegistrationSettings) Public() RegistrationSettings {
+	s.APIKey = ""
+	return s
+}
+
+func validateRegistration(settings RegistrationSettings) error {
+	if settings.MinReadyQuota > settings.AccountCapacity {
+		return errors.New("每号储备额度不能超过新账号预计额度")
+	}
+	if settings.BaseURL != "" {
+		parsed, err := url.Parse(settings.BaseURL)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return errors.New("注册服务地址必须是 HTTP(S) 服务根地址，凭证请填写在服务密钥中")
+		}
+	}
+	if settings.Enabled && (settings.BaseURL == "" || settings.APIKey == "") {
+		return errors.New("启用自动补号前请填写注册服务地址和服务密钥")
+	}
+	return nil
+}
+
+// UpdateRegistration 合并并保存注册联动设置：密钥留空保留原值，clear_api_key 清除；
+// 只传 enabled 的旧调用方等价于两个补号开关一起开关。
+func (c *Config) UpdateRegistration(changes map[string]any) (RegistrationSettings, error) {
+	c.mu.RLock()
+	previous, _ := c.raw["registration"].(map[string]any)
+	c.mu.RUnlock()
+	merged := map[string]any{}
+	for key, value := range previous {
+		merged[key] = value
+	}
+	if _, ok := changes["enabled"]; ok {
+		if _, demand := changes["demand_enabled"]; !demand {
+			if _, patrol := changes["patrol_enabled"]; !patrol {
+				changes["demand_enabled"], changes["patrol_enabled"] = changes["enabled"], changes["enabled"]
+			}
+		}
+	}
+	clearKey, _ := changes["clear_api_key"].(bool)
+	for key, value := range changes {
+		switch key {
+		case "api_key":
+			if text, _ := value.(string); strings.TrimSpace(text) != "" {
+				merged[key] = strings.TrimSpace(text)
+			}
+		case "enabled", "has_api_key", "clear_api_key":
+		default:
+			merged[key] = value
+		}
+	}
+	delete(merged, "enabled")
+	if clearKey {
+		merged["api_key"] = ""
+	}
+	data, err := yaml.Marshal(merged)
+	if err != nil {
+		return RegistrationSettings{}, err
+	}
+	var parsed Registration
+	if err := yaml.Unmarshal(data, &parsed); err != nil {
+		return RegistrationSettings{}, errors.New("注册联动设置格式不正确")
+	}
+	settings := parsed.Normalized()
+	if err := validateRegistration(settings); err != nil {
+		return RegistrationSettings{}, err
+	}
+	if _, err := c.Update(map[string]any{"registration": merged}); err != nil {
+		return RegistrationSettings{}, err
+	}
+	return settings, nil
 }
 
 func defaultResilience() Resilience {
@@ -321,7 +469,7 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 		return nil, err
 	}
 	c.Proxy, c.BaseURL, c.SystemPrompt, c.DefaultModel, c.ThinkingEffort, c.Account, c.Image, c.ProxyRuntime, c.Cache = current.Proxy, current.BaseURL, current.SystemPrompt, current.DefaultModel, current.ThinkingEffort, current.Account, current.Image, current.ProxyRuntime, current.Cache
-	c.Resilience, c.ProxyPool = defaultResilience(), current.ProxyPool
+	c.Resilience, c.ProxyPool, c.Registration = defaultResilience(), current.ProxyPool, current.Registration
 	if _, ok := c.raw["upstream_resilience"]; ok {
 		c.Resilience = current.Resilience
 	}
@@ -355,6 +503,7 @@ func (c *Config) publicLocked() map[string]any {
 	result["account_scheduling_mode"] = c.Account.Scheduling()
 	result["upstream_resilience"] = c.Resilience.Normalized()
 	result["proxy_pool"] = c.ProxyPool.Normalized()
+	result["registration"] = c.Registration.Normalized().Public()
 	storage := map[string]any{}
 	data, _ := yaml.Marshal(c.Image.Storage)
 	yaml.Unmarshal(data, &storage)

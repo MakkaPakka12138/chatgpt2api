@@ -40,6 +40,10 @@ type Account struct {
 	QuarantinedAt    *string `gorm:"size:64;index"`
 	QuarantineEvent  *string `gorm:"size:64"`
 	QuarantineReason *string `gorm:"type:text"`
+	// LimitsProgress 保存 conversation/init 返回的全部额度项，供号池展示对话次数
+	LimitsProgress []map[string]any `gorm:"type:text;serializer:json"`
+	// RegistrationRequestID 是注册服务（C）托管注册的请求号，用于入池后对账
+	RegistrationRequestID *string `gorm:"size:64;index"`
 }
 
 func (Account) TableName() string { return "accounts" }
