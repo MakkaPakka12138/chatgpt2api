@@ -42,7 +42,13 @@ cp /home/server/code/chatgpt2api-fork/config.example.yaml config.yaml
 install -d -m 700 data-v2
 ```
 
-编辑 `config.yaml`：`api-key` 填原 `config.json` 的 `auth-key`（或在 `.env` 设置 `CHATGPT2API_AUTH_KEY`），按需填写 `proxy`、`base_url` 等。然后构建（构建期间原容器继续服务）：
+编辑 `config.yaml`：`api-key` 填原 `config.json` 的 `auth-key`（或在 `.env` 设置 `CHATGPT2API_AUTH_KEY`），按需填写 `proxy`、`base_url` 等。
+
+把 `image_model_name` 设为 OpenAI Control 等调用方使用的生图模型名（原 Python 版默认 `gpt-image-2`）。Go 版默认是 `gpt-image-2.6`，同步接口 `/v1/images/*` 只接受这个名字，不一致会返回 unsupported image model；异步接口 `/api/image-tasks` 会自动映射。
+
+```yaml
+image_model_name: gpt-image-2
+```然后构建（构建期间原容器继续服务）：
 
 ```bash
 docker compose -f docker-compose.yml -f compose.fork.override.yml build app

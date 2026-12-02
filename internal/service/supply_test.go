@@ -86,6 +86,38 @@ func TestImageAPITaskWaitsOrFailsWithoutCapacity(t *testing.T) {
 	}
 }
 
+func TestImageAPITaskRunRequeuesOnlyWhenSupplyEnabled(t *testing.T) {
+	env, tasks, _ := newTaskEnv(t)
+	ctx := context.Background()
+	identity := Identity{ID: "key-1", Routes: []string{"web"}}
+	tasks.Submit(ctx, identity, ImageAPITaskInput{ClientTaskID: "job-1", RemainingImages: 3, Request: ImageRequest{Prompt: "cat", Model: "gpt-image-2"}})
+	key := taskKey("key-1", "job-1")
+	input, err := tasks.readInput(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 没有账号：生图返回额度不足，开启补号时回到队列等待新账号
+	env.config.Registration = config.Registration{DemandEnabled: boolPointer(true), BaseURL: "http://c", APIKey: "k"}
+	tasks.active[key] = true
+	tasks.run(key, identity, "generate", input)
+	item := tasks.List(ctx, identity, []string{"job-1"})["items"].([]map[string]any)[0]
+	if item["status"] != taskQueued || item["phase"] != "waiting_account" || tasks.active[key] {
+		t.Fatalf("with supply enabled the task should wait for accounts: %v", item)
+	}
+	if tasks.DemandSnapshot().PendingImages != 1+2 {
+		t.Fatal("waiting task should keep counting toward demand")
+	}
+	env.config.Registration = config.Registration{}
+	tasks.run(key, identity, "generate", input)
+	item = tasks.List(ctx, identity, []string{"job-1"})["items"].([]map[string]any)[0]
+	if item["status"] != taskError || item["error_code"] != "insufficient_quota" {
+		t.Fatalf("without supply the task should fail: %v", item)
+	}
+	if tasks.DemandSnapshot().PendingImages != 0 {
+		t.Fatal("failed task must drop its forecast")
+	}
+}
+
 func TestImageAPITaskRecoveryAfterRestart(t *testing.T) {
 	env, tasks, _ := newTaskEnv(t)
 	ctx := context.Background()

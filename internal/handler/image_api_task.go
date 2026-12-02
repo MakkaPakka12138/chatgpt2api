@@ -225,6 +225,10 @@ func (h *RegistrationHandler) settings(c *gin.Context) {
 
 func (h *RegistrationHandler) connection(c *gin.Context) {
 	result, err := h.supply.CheckConnection(c.Request.Context())
+	if errors.Is(err, service.ErrRegistrationNotConfigured) {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
 	if err != nil {
 		writeError(c, http.StatusBadGateway, err)
 		return

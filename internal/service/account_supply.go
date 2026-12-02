@@ -316,11 +316,14 @@ func (s *AccountSupplyService) tick(ctx context.Context) error {
 	return nil
 }
 
+// ErrRegistrationNotConfigured 表示还没保存注册服务地址或密钥。
+var ErrRegistrationNotConfigured = errors.New("请先保存注册服务地址和服务密钥")
+
 // CheckConnection 用已保存的地址和密钥检查注册服务，不触发注册。
 func (s *AccountSupplyService) CheckConnection(ctx context.Context) (map[string]any, error) {
 	settings := s.config.Registration.Normalized()
 	if settings.BaseURL == "" || settings.APIKey == "" {
-		return nil, errors.New("请先保存注册服务地址和服务密钥")
+		return nil, ErrRegistrationNotConfigured
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, settings.BaseURL+"/api/integration/status", nil)
 	if err != nil {
