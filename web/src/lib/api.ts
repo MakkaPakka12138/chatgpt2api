@@ -47,10 +47,11 @@ export type Account = {
   upload_last_error?: string | null;
   email?: string | null;
   user_id?: string | null;
+  created_at?: string | null;
   limits_progress?: Array<{
     feature_name?: string;
-    remaining?: number;
-    reset_after?: string;
+    remaining?: number | null;
+    reset_after?: string | null;
   }>;
   default_model_slug?: string | null;
   restore_at?: string | null;

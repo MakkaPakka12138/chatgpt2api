@@ -5,10 +5,13 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { httpRequest } from "@/lib/request";
 
 type RegistrationSettings = {
   enabled: boolean;
+  demand_enabled: boolean;
+  patrol_enabled: boolean;
   base_url: string;
   api_key: string;
   has_api_key?: boolean;
@@ -25,6 +28,10 @@ type RegistrationSettings = {
   want_refresh_token: boolean;
 };
 type SupplyStatus = {
+  patrol_enabled?: boolean;
+  demand_enabled?: boolean;
+  patrol_required?: number;
+  demand_required?: number;
   ready_accounts?: number;
   remaining_images?: number;
   pending_images?: number;
@@ -87,10 +94,23 @@ export function RegistrationCard() {
       value={String(settings[key])} onChange={event => update(key, Number(event.target.value))} /></label>;
 
   return <Card className="rounded-2xl border-stone-200 bg-white/90"><CardContent className="space-y-5 p-6">
-    <div className="flex flex-wrap items-center justify-between gap-3">
-      <div><h2 className="text-lg font-semibold">账号储备与注册联动</h2><p className="mt-1 text-sm text-stone-500">接收 OpenAI Control 的图片任务，缺号时调度注册服务，验证通过后自动继续生图。</p></div>
-      <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={settings.enabled}
-        onChange={event => update("enabled", event.target.checked)} />自动补号</label>
+    <div><h2 className="text-lg font-semibold">账号储备与注册联动</h2><p className="mt-1 text-sm text-stone-500">接收 OpenAI Control 的图片任务，缺号时调度注册服务，验证通过后自动继续生图。</p></div>
+
+    <div className="grid gap-3 md:grid-cols-2">
+      <div className="flex items-start justify-between gap-4 rounded-xl border border-stone-200 bg-stone-50 p-4">
+        <div className="space-y-1">
+          <div className="text-sm font-medium">按需补号</div>
+          <p className="text-xs leading-relaxed text-stone-500">使用过程中发现账号额度不够生成待处理图片时，自动注册补号。</p>
+        </div>
+        <Switch checked={settings.demand_enabled} onCheckedChange={value => update("demand_enabled", value)} />
+      </div>
+      <div className="flex items-start justify-between gap-4 rounded-xl border border-stone-200 bg-stone-50 p-4">
+        <div className="space-y-1">
+          <div className="text-sm font-medium">巡查补号</div>
+          <p className="text-xs leading-relaxed text-stone-500">日常巡检发现可用账号数低于目标值时，后台补齐到设定数量。</p>
+        </div>
+        <Switch checked={settings.patrol_enabled} onCheckedChange={value => update("patrol_enabled", value)} />
+      </div>
     </div>
     <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
       {[["可用储备", status.ready_accounts], ["剩余额度（张）", status.remaining_images], ["待生成（张）", status.pending_images], ["注册中", status.registration_inflight]].map(([label, value]) =>
@@ -119,7 +139,11 @@ export function RegistrationCard() {
       <label className="mt-4 flex items-center gap-2"><input type="checkbox" checked={settings.want_refresh_token}
         onChange={event => update("want_refresh_token", event.target.checked)} />注册时额外获取续期凭证（取决于 C 的授权流程）</label>
     </details>
-    <div className="text-sm text-stone-500">当前预计还需 {status.needed_accounts ?? 0} 个账号，目标注册并发 {status.target_concurrency ?? 0}。保存并开启后生效；最低数设为 0 时只按图片需求补号。</div>
+    <div className="text-sm text-stone-500">
+      当前预计还需 {status.needed_accounts ?? 0} 个账号，目标注册并发 {status.target_concurrency ?? 0}。
+      其中按需补号需要 {status.demand_enabled ? (status.demand_required ?? 0) : "已关闭"} 个、
+      巡查补号需要 {status.patrol_enabled ? (status.patrol_required ?? 0) : "已关闭"} 个；两个开关互不影响，保存后立即生效。
+    </div>
     {!!status.backoff_until && status.backoff_until > Date.now() / 1000 && <p className="text-sm text-amber-600">连续注册失败，暂停至 {new Date(status.backoff_until * 1000).toLocaleTimeString()}</p>}
     {status.last_error && <p className="break-words text-sm text-rose-600">{status.last_error}</p>}
     {connection && <p className="text-sm text-stone-600">{connection}</p>}

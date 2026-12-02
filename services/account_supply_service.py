@@ -165,9 +165,23 @@ class AccountSupplyService:
         now = time.time()
         with self._lock:
             pending = [item for item in self._orders.values() if item["status"] in {"submitting", "running", "validating"}]
-            required = max(0, settings["min_ready_accounts"] - pool["ready_accounts"], math.ceil(
-                (demand["pending_images"] + settings["min_ready_accounts"] * settings["min_ready_quota"]
-                 - pool["remaining_total"]) / settings["account_capacity"]))
+            # 两条补号路径分开算，各自受自己的开关控制：
+            #   巡查补号(patrol)：把可用账号数和储备额度补到「最低可用账号数」的目标
+            #   按需补号(demand)：只看还有多少张图要生成，够不够额度
+            patrol_required = max(
+                max(0, settings["min_ready_accounts"] - pool["ready_accounts"]),
+                math.ceil(max(
+                    0,
+                    settings["min_ready_accounts"] * settings["min_ready_quota"] - pool["remaining_total"],
+                ) / settings["account_capacity"]),
+            )
+            demand_required = math.ceil(max(
+                0, demand["pending_images"] - pool["remaining_total"],
+            ) / settings["account_capacity"])
+            required = max(
+                patrol_required if settings["patrol_enabled"] else 0,
+                demand_required if settings["demand_enabled"] else 0,
+            )
             deficit = max(0, required - len(pending))
             probability = settings["success_rate_percent"] / 100
             steady = math.ceil(demand["image_rate"] * settings["registration_seconds"] / (settings["account_capacity"] * probability))
@@ -177,6 +191,8 @@ class AccountSupplyService:
                 self._backoff_until = now + settings["failure_backoff_seconds"]
                 self._failures = 0
             self._state = {"enabled": settings["enabled"], "minimum": settings["min_ready_accounts"],
+                "patrol_enabled": settings["patrol_enabled"], "demand_enabled": settings["demand_enabled"],
+                "patrol_required": patrol_required, "demand_required": demand_required,
                 "ready_accounts": pool["ready_accounts"], "remaining_images": pool["remaining_total"],
                 "pending_images": demand["pending_images"], "registration_inflight": len(pending),
                 "needed_accounts": deficit, "target_concurrency": concurrency, "updated_at": now}

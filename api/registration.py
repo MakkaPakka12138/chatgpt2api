@@ -25,6 +25,10 @@ def create_router():
     async def settings(body: RegistrationSettingsRequest, authorization: str | None = Header(default=None)):
         require_admin(authorization)
         changes = body.model_dump()
+        # 旧调用方只传 enabled：等价于两个补号开关一起开/关
+        if "enabled" in changes and "demand_enabled" not in changes and "patrol_enabled" not in changes:
+            changes["demand_enabled"] = changes["enabled"]
+            changes["patrol_enabled"] = changes["enabled"]
         current = config.get_registration_settings()
         active = account_supply_service.status().get("registration_inflight", 0)
         if active and str(changes.get("base_url", current["base_url"])).rstrip("/") != current["base_url"]:
