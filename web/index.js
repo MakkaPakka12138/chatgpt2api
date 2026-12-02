@@ -60,8 +60,22 @@ api.stream = async (path, body, onEvent) => {
 
 /* ---------- 通用函数与组件 ---------- */
 /* ---------- 格式化 ---------- */
-const fmtTime = (value) => value ? dayjs(value).format("YYYY-MM-DD HH:mm:ss") : "—";
-const fmtShort = (value) => value ? dayjs(value).format("MM-DD HH:mm") : "—";
+/** 解析服务器时间：带 Z 或偏移的保留原时刻；历史记录没有时区时按 UTC 处理（原部署容器使用 UTC）。 */
+function serverTime(value) {
+  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(value.trim())) return dayjs(`${value.trim().replace(" ", "T")}Z`);
+  return dayjs(value);
+}
+
+/** 浏览器本地日期范围换算为 UTC 边界：开始日当地零点，结束日次日当地零点（排他），适配 23/25 小时日期。 */
+function localRange([start, end] = []) {
+  return {
+    start_at: start ? dayjs(start).startOf("day").toISOString() : undefined,
+    end_before: end ? dayjs(end).add(1, "day").startOf("day").toISOString() : undefined,
+  };
+}
+
+const fmtTime = (value) => value ? serverTime(value).format("YYYY-MM-DD HH:mm:ss") : "—";
+const fmtShort = (value) => value ? serverTime(value).format("MM-DD HH:mm") : "—";
 const fmtNumber = (value) => new Intl.NumberFormat("zh-CN").format(value);
 
 function fmtBytes(bytes) {
@@ -1070,9 +1084,9 @@ Alpine.data("accounts", () => {
     },
 
     get metrics() {
-      const { total, active, limited, abnormal, disabled, quota, inflight } = this.summary;
+      const { total, active, limited, abnormal, disabled, quota, inflight, quarantined = 0 } = this.summary;
       return [
-        { label: "账号总数", icon: "users-round", value: total, meta: `禁用 ${disabled}` },
+        { label: "账号总数", icon: "users-round", value: total, meta: `禁用 ${disabled} · 已隔离 ${quarantined}` },
         { label: "正常账号", icon: "circle-check", value: active, meta: `限流 ${limited} · 异常 ${abnormal}` },
         { label: "剩余额度", icon: "coins", value: quota, meta: "全部账号合计" },
         { label: "进行中", icon: "activity", value: inflight, meta: "正在生成的图片" },
@@ -1089,10 +1103,26 @@ Alpine.data("accounts", () => {
 
     resetText(value) {
       if (!value) return "—";
-      const seconds = dayjs(value).diff(dayjs(), "second");
+      const seconds = serverTime(value).diff(dayjs(), "second");
       if (seconds <= 0) return "已恢复";
       const pad = (number) => String(number).padStart(2, "0");
       return `${Math.floor(seconds / 3600)}h:${pad(Math.floor(seconds % 3600 / 60))}m`;
+    },
+
+    /** 上传额度：Codex 直接提交图片不占用；冷却中显示预计恢复分钟数；恢复时间已过或未返回时为未知。 */
+    upload(item) {
+      if (item.is_codex) return { text: "不适用", tone: "text-subtle", tip: "Codex 线路直接提交图片内容" };
+      const blocked = item.upload_blocked_until && serverTime(item.upload_blocked_until).isAfter(dayjs());
+      if (blocked) return { text: `受限 ${Math.max(1, serverTime(item.upload_blocked_until).diff(dayjs(), "minute"))} 分钟`, tone: "text-danger", tip: item.upload_last_error || "上传冷却中" };
+      const expired = item.upload_reset_at && !serverTime(item.upload_reset_at).isAfter(dayjs());
+      if (item.upload_remaining === null || item.upload_remaining === undefined || expired) return { text: "未知", tone: "text-subtle", tip: "上游未返回上传额度，下一次上传时验证" };
+      return { text: fmtNumber(item.upload_remaining), tone: item.upload_remaining < 20 ? "text-warning" : "", tip: item.upload_reset_at ? `恢复时间 ${fmtTime(item.upload_reset_at)}` : "已知剩余上传次数" };
+    },
+
+    proxyText(item) {
+      const assignment = item.proxy_assignment;
+      if (!assignment) return item.proxy ? "专属代理" : "统一代理";
+      return assignment.exit_ip ? `${assignment.name} · ${assignment.exit_ip}` : assignment.name;
     },
 
     mask: (value) => `${value.slice(0, 28)}…${value.slice(-14)}`,
@@ -1148,7 +1178,9 @@ Alpine.data("accounts", () => {
     },
 
     openEdit(account) {
-      this.edit = { open: true, account, status: account.status, proxy: account.proxy, saving: false, testing: false };
+      const choice = account.proxy_assignment?.choice ?? (account.proxy ? "legacy" : "auto");
+      this.edit = { open: true, account, status: account.status, proxy: account.proxy, choice, poolEnabled: false, nodes: [], saving: false, testing: false };
+      api("/api/proxy-pool").then((pool) => Object.assign(this.edit, { poolEnabled: pool.enabled, nodes: pool.items.filter((node) => node.enabled && node.status === "healthy") })).catch(() => {});
     },
 
     async testProxy() {
@@ -1166,7 +1198,7 @@ Alpine.data("accounts", () => {
     async saveEdit() {
       this.edit.saving = true;
       try {
-        await api("/api/accounts/update", { method: "POST", body: { access_token: this.edit.account.access_token, status: this.edit.status, proxy: this.edit.proxy } });
+        await api("/api/accounts/update", { method: "POST", body: { access_token: this.edit.account.access_token, status: this.edit.status, proxy: this.edit.choice === "legacy" ? this.edit.proxy : this.edit.account.proxy, proxy_pool_choice: this.edit.choice } });
         this.edit.open = false;
         await this.loadAccounts();
       } catch (error) {
@@ -1504,8 +1536,7 @@ Alpine.data("gallery", () => ({
   },
 
   get filters() {
-    const [start_date, end_date] = this.range;
-    return { start_date, end_date };
+    return localRange(this.range);
   },
 
   get filtered() {
@@ -1576,7 +1607,7 @@ Alpine.data("gallery", () => ({
 
   async removeByDate() {
     await this.run("delete", async () => {
-      await api("/api/images/delete", { method: "POST", body: { end_date: this.byDate.date, all_matching: true } });
+      await api("/api/images/delete", { method: "POST", body: { end_before: localRange([null, this.byDate.date]).end_before, all_matching: true } });
       this.byDate.open = false;
       await this.load();
     });
@@ -1600,6 +1631,83 @@ Alpine.data("gallery", () => ({
   },
 }));
 
+/* ---------- 页面：abnormal ---------- */
+/** 异常账号：自动隔离和号池中标为异常的账号，支持验证恢复与确认删除。 */
+Alpine.data("abnormal", () => ({
+  items: [],
+  loading: true,
+  busy: "",
+  query: "",
+  page: 1,
+  size: 20,
+  selected: [],
+  events: { invalid_token: "登录失效", remote_info: "额度查询失效", text_stream: "对话失效", image_stream: "生图失效", recover_abnormal_account_failed: "恢复验证失败" },
+
+  init() {
+    this.load();
+    this.$watch("query", () => this.page = 1);
+  },
+
+  async load() {
+    this.loading = true;
+    try {
+      this.items = (await api("/api/accounts/abnormal")).items;
+      this.selected = this.selected.filter((token) => this.items.some((item) => item.access_token === token));
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      this.loading = false;
+    }
+  },
+
+  get filtered() {
+    const query = this.query.trim().toLowerCase();
+    return query ? this.items.filter((item) => (item.email || "").toLowerCase().includes(query)) : this.items;
+  },
+
+  get paged() {
+    return this.filtered.slice((this.page - 1) * this.size, this.page * this.size);
+  },
+
+  get pageSelected() {
+    return this.paged.length > 0 && this.paged.every((item) => this.selected.includes(item.access_token));
+  },
+
+  reason: (item) => item.quarantine_reason || item.last_error || "—",
+  eventText(item) {
+    return item.quarantined_at ? (this.events[item.quarantine_event] ?? item.quarantine_event ?? "已隔离") : "号池中标为异常";
+  },
+
+  async recover(tokens) {
+    if (tokens.length > 20) return toast("每次最多验证 20 个账号");
+    this.busy = tokens.length === 1 ? tokens[0] : "recover";
+    try {
+      const data = await api("/api/accounts/abnormal/recover", { method: "POST", body: { tokens } });
+      this.items = data.items;
+      this.selected = [];
+      toast(`已恢复 ${data.restored} 个账号${data.errors.length ? `，${data.errors.length} 个未通过：${data.errors[0].error}` : ""}`, data.errors.length ? "error" : "info");
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      this.busy = "";
+    }
+  },
+
+  async remove(tokens) {
+    if (!await confirmDialog({ title: tokens.length > 1 ? `删除 ${tokens.length} 个异常账号` : "删除异常账号", text: "将清除本地保存的凭据和资料，删除后无法恢复。", ok: "删除" })) return;
+    this.busy = "delete";
+    try {
+      const data = await api("/api/accounts/abnormal", { method: "DELETE", body: { tokens } });
+      this.items = data.items;
+      this.selected = [];
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      this.busy = "";
+    }
+  },
+}));
+
 /* ---------- 页面：logs ---------- */
 const LOG_STATUS = {
   running: { label: "调用中", title: "调用中", icon: "loader-circle", tone: "text-info", badge: "badge-info", bar: "progress-info" },
@@ -1619,6 +1727,23 @@ const LOG_FIELDS = {
   started_at: "开始时间",
   status: "状态",
   updated_at: "更新时间",
+  ended_at: "结束时间",
+  request_id: "请求 ID",
+  account_email: "账号",
+  conversation_id: "会话 ID",
+  error: "错误",
+  error_code: "错误代码",
+  http_status: "HTTP 状态",
+};
+
+/** 连接与重试记录的阶段、动作名称。 */
+const TRACE_LABELS = {
+  client_setup: "建立客户端", bootstrap: "首页连接", requirements_prepare: "对话凭证 prepare", requirements_finalize: "对话凭证 finalize",
+  conversation_prepare: "对话准备", conversation_submit: "提交对话", conversation_stream: "接收回复", file_upload: "上传文件",
+  reconnect: "原账号重新连接", refresh_or_switch_account: "刷新凭证或换号", stop: "停止", stop_reply_started: "已输出文字，停止", stop_upstream_accepted: "上游已接受对话，停止",
+  success: "成功", failed: "失败", cancelled: "已取消", running: "进行中",
+  dns_failed: "域名解析失败", connect_failed: "建立连接失败", tls_connect: "TLS 握手失败", proxy_connect: "代理连接失败", certificate_verify: "证书验证失败",
+  timeout: "超时", connection_reset: "连接被重置", http_error: "HTTP 错误", quota_limited: "限流", token_invalid: "登录失效", other: "其他",
 };
 
 Alpine.data("logs", () => {
@@ -1642,7 +1767,9 @@ Alpine.data("logs", () => {
     status: (log) => LOG_STATUS[log.detail.status],
     urls: (log) => log.detail.urls ?? [],
     thumb: (url) => url.replace("/images/", "/image-thumbnails/"),
-    duration: (log) => log.detail.status === "running" ? Date.now() - dayjs(log.detail.started_at).valueOf() : log.detail.duration_ms,
+    duration: (log) => log.detail.status === "running" ? Date.now() - serverTime(log.detail.started_at).valueOf() : log.detail.duration_ms,
+    trace: (log) => log.detail.network_trace?.attempts ?? [],
+    traceLabel: (key) => TRACE_LABELS[key] ?? key,
 
     init() {
       this.load();
@@ -1661,9 +1788,8 @@ Alpine.data("logs", () => {
     },
 
     async load() {
-      const [start_date, end_date] = this.range;
       try {
-        const data = await api(`/api/logs?${new URLSearchParams(Object.entries({ start_date, end_date, page: this.page, page_size: this.size }).filter(([, value]) => value))}`);
+        const data = await api(`/api/logs?${new URLSearchParams(Object.entries({ ...localRange(this.range), page: this.page, page_size: this.size }).filter(([, value]) => value))}`);
         this.items = data.items;
         this.total = data.total;
         if (this.detail) this.detail = data.items.find((log) => log.id === this.detail.id) ?? this.detail;
@@ -1717,12 +1843,16 @@ Alpine.data("logs", () => {
 /** 左侧分组：保存时只提交有改动的分组字段，服务端按字段合并。 */
 const SETTING_TABS = [
   { key: "global", label: "全局设置", fields: ["image_model_name", "default_upstream_model_name", "default_thinking_effort", "image_codex_model", "image_codex_image_model", "global_system_prompt"] },
-  { key: "account", label: "账号维护", fields: ["refresh_account_interval_minute", "auto_remove_invalid_accounts"] },
+  { key: "account", label: "账号维护", fields: ["refresh_account_interval_minute", "auto_remove_invalid_accounts", "account_scheduling_mode"] },
   { key: "image", label: "图片生成", fields: ["base_url", "image_retention_days", "image_poll_timeout_secs", "image_account_concurrency", "image_account_retries", "remove_conversation_after_result"] },
   { key: "storage", label: "图片存储", fields: ["image_storage"] },
-  { key: "proxy", label: "网络代理", fields: ["proxy"] },
+  { key: "proxy", label: "网络代理", fields: ["proxy", "upstream_resilience"] },
+  { key: "pool", label: "代理池", fields: [] },
   { key: "clearance", label: "FlareSolverr", fields: ["proxy_runtime"] },
 ];
+
+const NODE_STATUS = { healthy: ["健康", "badge-success"], cooldown: ["冷却中", "badge-error"], unknown: ["待检测", "badge-neutral"] };
+const NODE_CATEGORY = { ok: "正常", network_error: "网络错误", target_blocked: "目标受阻（403/429）", upstream_error: "上游 5xx", unexpected_response: "响应异常" };
 
 Alpine.data("settings", () => ({
   tabs: SETTING_TABS,
@@ -1747,9 +1877,83 @@ Alpine.data("settings", () => ({
     { key: "timeout_sec", label: "获取超时", desc: "单次获取通行凭证允许等待的最长时间。" },
     { key: "refresh_interval", label: "刷新间隔", desc: "通行凭证自动重新获取的间隔。" },
   ],
+  schedulingModes: [["round_robin", "轮询"], ["sequential", "顺序使用"]],
+  resilienceNumbers: [
+    { key: "retry_attempts", label: "验证重试次数", desc: "生图前账号验证遇到网络层失败时，对同一账号重试的次数（0–5）。", unit: "次", step: 1 },
+    { key: "retry_base_delay_secs", label: "基础等待", desc: "指数退避的基础等待，第 n 次重试等待 基础 × 2ⁿ（0.5–10）。", unit: "秒", step: 0.5 },
+    { key: "retry_max_delay_secs", label: "最长等待", desc: "单次重试等待的上限，不小于基础等待（1–60）。", unit: "秒", step: 1 },
+    { key: "failover_cooldown_secs", label: "切换冷却", desc: "统一代理失败后改用备用代理的时长，期满回到主代理（10–600）。", unit: "秒", step: 10 },
+  ],
+  nodeStatus: NODE_STATUS,
+  nodeCategory: NODE_CATEGORY,
+  pool: null,
+  node: { open: false, id: "", name: "", url: "", enabled: true, max_concurrency: 2, has_credentials: false },
+  failover: null,
 
   init() {
     this.load();
+    this.$watch("tab", (tab) => {
+      if (tab === "pool") this.loadPool();
+      if (tab === "proxy") this.loadFailover();
+    });
+  },
+
+  loadFailover() {
+    api("/api/proxy/runtime").then(({ status }) => this.failover = status.failover).catch(() => {});
+  },
+
+  testBackup() {
+    this.run("test-backup", async () => {
+      const { result } = await api("/api/proxy/test", { method: "POST", body: { url: this.config.upstream_resilience.backup_proxy_url } });
+      this.results.backup = { ok: result.ok, text: result.ok ? `备用代理可用：HTTP ${result.status}，${result.latency_ms} ms` : `备用代理不可用：${result.error}` };
+    });
+  },
+
+  /* ---------- 代理池：开关与节点修改立即生效，不走页面保存 ---------- */
+  async loadPool() {
+    try {
+      this.pool = await api("/api/proxy-pool");
+    } catch (error) {
+      toast(error.message);
+    }
+  },
+
+  poolSettings(enabled, interval) {
+    this.run("pool-settings", async () => {
+      this.pool = await api("/api/proxy-pool/settings", { method: "POST", body: { enabled, check_interval_seconds: Number(interval) || 300 } });
+    });
+  },
+
+  openNode(item) {
+    this.node = item
+      ? { open: true, id: item.id, name: item.name, url: "", enabled: item.enabled, max_concurrency: item.max_concurrency, has_credentials: item.has_credentials, address: item.address }
+      : { open: true, id: "", name: "", url: "", enabled: true, max_concurrency: 2, has_credentials: false, address: "" };
+  },
+
+  saveNode() {
+    this.run("pool-node", async () => {
+      const { id, name, url, enabled, max_concurrency } = this.node;
+      const body = { name, enabled, max_concurrency: Number(max_concurrency) || 2, ...(url.trim() ? { url: url.trim() } : {}) };
+      this.pool = await api(id ? `/api/proxy-pool/nodes/${id}` : "/api/proxy-pool/nodes", { method: id ? "PUT" : "POST", body });
+      this.node.open = false;
+    });
+  },
+
+  async deleteNode(item) {
+    if (!await confirmDialog({ title: "删除代理", text: `绑定到「${item.name}」的 ${item.bound_accounts} 个账号会迁移到其他健康代理或统一代理。`, ok: "删除" })) return;
+    this.run(`pool-delete:${item.id}`, async () => {
+      this.pool = await api(`/api/proxy-pool/nodes/${item.id}`, { method: "DELETE" });
+    });
+  },
+
+  checkNode(item) {
+    this.run(`pool-check:${item.id}`, async () => {
+      this.pool = await api(`/api/proxy-pool/nodes/${item.id}/check`, { method: "POST" });
+    });
+  },
+
+  nodeName(id) {
+    return this.pool?.items.find((item) => item.id === id)?.name ?? (id ? "已删除的代理" : "统一代理");
   },
 
   async load() {
@@ -1775,6 +1979,7 @@ Alpine.data("settings", () => ({
   },
 
   isDirty(tab) {
+    if (!this.config || !this.saved) return false;
     return SETTING_TABS.find((item) => item.key === tab).fields.some((key) => JSON.stringify(this.config[key]) !== JSON.stringify(this.saved[key]));
   },
 
@@ -1938,6 +2143,7 @@ const routes = {
   "/overview": { page: "overview", role: ADMIN },
   "/chat": { page: "chat" },
   "/accounts": { page: "accounts", role: ADMIN },
+  "/accounts/abnormal": { page: "abnormal", role: ADMIN },
   "/keys": { page: "keys", role: ADMIN },
   "/gallery": { page: "gallery", role: ADMIN },
   "/logs": { page: "logs", role: ADMIN },
@@ -1951,6 +2157,7 @@ const adminNav = [
   { group: "管理" },
   { path: "/overview", label: "概览", icon: "layout-dashboard" },
   { path: "/accounts", label: "号池", icon: "users-round" },
+  { path: "/accounts/abnormal", label: "异常账号", icon: "shield-alert" },
   { path: "/keys", label: "密钥", icon: "key-round" },
   { path: "/gallery", label: "图库", icon: "images" },
   { path: "/logs", label: "日志", icon: "scroll-text" },

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -55,12 +56,54 @@ type OpenAIBackendAPI struct {
 	sessionID    string
 	build        string
 	version      string
+	uploader     UploadFunc
+	tracer       Tracer
+	accepted     bool
 }
 
 type ClientProvider interface {
 	TLSClient(accountProxy string, resource bool, timeoutSeconds ...int) (tls_client.HttpClient, error)
 	UpstreamClearance(ctx context.Context, targetURL string) (string, map[string]string)
 }
+
+// TransportReporter 是 ClientProvider 的可选能力：接收未到达 HTTP 层的网络失败，
+// 用于代理池提前检测和统一代理的备用切换。
+type TransportReporter interface {
+	ReportTransport(accountProxy string, resource bool, err error)
+}
+
+// UploadFunc 替换参考图上传，供服务层做账号级上传缓存和额度预占。
+type UploadFunc func(ctx context.Context, data []byte, width int, height int, contentType string, filename string) (map[string]any, error)
+
+// Tracer 记录每个 HTTP 步骤；返回的函数在请求结束时调用。只记录阶段、方法、
+// 不含 query 的目标地址、状态码和耗时，不记录请求头和正文。
+type Tracer interface {
+	Step(stage string, method string, target string) func(status int, err error)
+}
+
+// Limits 是 conversation/init 返回的生图和文件上传额度；上传额度未返回时为 nil。
+type Limits struct {
+	ImageRemaining  int
+	ImageResetAfter string
+	UploadRemaining *int
+	UploadResetAt   *string
+}
+
+// WithUploader 使用服务层提供的上传实现（缓存、额度预占）。
+func (u *OpenAIBackendAPI) WithUploader(uploader UploadFunc) *OpenAIBackendAPI {
+	u.uploader = uploader
+	return u
+}
+
+// WithTracer 记录本客户端发出的每个 HTTP 步骤。
+func (u *OpenAIBackendAPI) WithTracer(tracer Tracer) *OpenAIBackendAPI {
+	u.tracer = tracer
+	return u
+}
+
+// ConversationAccepted 表示 /backend-api/f/conversation 已返回成功状态，上游已接受
+// 本轮对话；此后即使流中断也不能重新提交。
+func (u *OpenAIBackendAPI) ConversationAccepted() bool { return u.accepted }
 
 func NewOpenAIBackendAPI(token string, accountProxy string, proxy ClientProvider, cfg *config.Config) *OpenAIBackendAPI {
 	options := OpenAIBackendOptions{DefaultUpstreamModelName: cfg.DefaultModel, DefaultThinkingEffort: cfg.ThinkingEffort, ImagePollTimeoutSeconds: float64(cfg.Image.PollTimeoutSeconds), ImagePollIntervalSeconds: cfg.Image.PollIntervalSeconds, ImagePollInitialWait: cfg.Image.PollInitialWaitSeconds}
@@ -105,28 +148,76 @@ func (u *OpenAIBackendAPI) Me(ctx context.Context) (string, error) {
 }
 
 func (u *OpenAIBackendAPI) QuotaInfo(ctx context.Context) (int, string, error) {
+	limits, err := u.Limits(ctx)
+	return limits.ImageRemaining, limits.ImageResetAfter, err
+}
+
+// Limits 读取生图额度，并在上游返回可识别的文件上传项目时一并读取上传余量。
+func (u *OpenAIBackendAPI) Limits(ctx context.Context) (Limits, error) {
 	payload := map[string]any{"gizmo_id": nil, "requested_default_model": nil, "conversation_id": nil, "conversation_origin": nil, "system_hints": nil, "timezone": "Asia/Shanghai", "timezone_offset_min": -480}
 	response, err := u.request(ctx, http.MethodPost, "/backend-api/conversation/init", payload, nil)
 	if err != nil {
-		return 0, "", err
+		return Limits{}, err
 	}
 	defer response.Body.Close()
 	var result struct {
-		Limits []struct {
-			Feature    string `json:"feature_name"`
-			Remaining  int    `json:"remaining"`
-			ResetAfter string `json:"reset_after"`
-		} `json:"limits_progress"`
+		Limits []map[string]any `json:"limits_progress"`
 	}
 	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
-		return 0, "", err
+		return Limits{}, err
 	}
-	for _, limit := range result.Limits {
-		if limit.Feature == "image_gen" {
-			return limit.Remaining, limit.ResetAfter, nil
+	return parseLimits(result.Limits, time.Now()), nil
+}
+
+var uploadLimitFeatures = map[string]bool{"file_upload": true, "file_uploads": true, "uploads": true, "file_upload_limit": true}
+
+func parseLimits(items []map[string]any, now time.Time) Limits {
+	result := Limits{}
+	imageFound, uploadFound := false, false
+	for _, item := range items {
+		feature, _ := item["feature_name"].(string)
+		remaining, ok := limitNumber(item["remaining"])
+		if !ok {
+			continue
+		}
+		if feature == "image_gen" && !imageFound {
+			imageFound = true
+			result.ImageRemaining = max(0, int(remaining))
+			result.ImageResetAfter, _ = item["reset_after"].(string)
+		}
+		if uploadLimitFeatures[feature] && !uploadFound {
+			uploadFound = true
+			value := max(0, int(remaining))
+			result.UploadRemaining = &value
+			result.UploadResetAt = limitResetTime(item["reset_after"], now)
 		}
 	}
-	return 0, "", nil
+	return result
+}
+
+func limitNumber(value any) (float64, bool) {
+	switch current := value.(type) {
+	case float64:
+		return current, true
+	case string:
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(current), 64)
+		return parsed, err == nil
+	}
+	return 0, false
+}
+
+// limitResetTime 接受与生图额度一致的绝对时间，也接受相对秒数。
+func limitResetTime(value any, now time.Time) *string {
+	if text, ok := value.(string); ok {
+		if _, err := time.Parse(time.RFC3339, strings.TrimSpace(text)); err == nil {
+			return &text
+		}
+	}
+	if seconds, ok := limitNumber(value); ok && seconds >= 0 {
+		reset := now.Add(time.Duration(seconds * float64(time.Second))).UTC().Format(time.RFC3339)
+		return &reset
+	}
+	return nil
 }
 
 func (u *OpenAIBackendAPI) StartConversation(ctx context.Context, messages []map[string]any, model string, effort string, hints []string, search bool, delta func(string) error, createdCallbacks ...func(string) error) (string, error) {
@@ -154,6 +245,7 @@ func (u *OpenAIBackendAPI) startConversation(ctx context.Context, messages []map
 // startConversationWithMessage also returns the assistant message id, letting
 // callers address that message without fetching the conversation again.
 func (u *OpenAIBackendAPI) startConversationWithMessage(ctx context.Context, messages []map[string]any, model string, effort string, hints []string, search bool, requireText bool, delta func(string) error, created func(string) error) (string, string, error) {
+	u.accepted = false
 	if err := u.bootstrap(ctx); err != nil {
 		return "", "", err
 	}
@@ -326,10 +418,22 @@ func (u *OpenAIBackendAPI) Upload(ctx context.Context, data []byte, width int, h
 	if len(filenames) > 0 {
 		filename = filenames[0]
 	}
+	return u.UploadWithHook(ctx, data, width, height, contentType, filename, nil)
+}
+
+// UploadWithHook 创建、传输并确认一个新文件；上游成功创建文件后调用 created，
+// 调用方据此判断是否实际消耗了一次上传额度。上传上限错误转为 UploadLimitError。
+func (u *OpenAIBackendAPI) UploadWithHook(ctx context.Context, data []byte, width int, height int, contentType string, filename string, created func()) (map[string]any, error) {
 	payload := map[string]any{"file_name": filename, "file_size": len(data), "use_case": "multimodal", "width": width, "height": height}
 	response, err := u.request(ctx, http.MethodPost, "/backend-api/files", payload, nil)
 	if err != nil {
+		if limit := AsUploadLimit(err); limit != nil {
+			return nil, limit
+		}
 		return nil, err
+	}
+	if created != nil {
+		created()
 	}
 	var metadata map[string]any
 	if err := json.NewDecoder(response.Body).Decode(&metadata); err != nil {
@@ -358,6 +462,7 @@ func (u *OpenAIBackendAPI) Upload(ctx context.Context, data []byte, width int, h
 	}
 	uploadResponse, err := client.Do(req)
 	if err != nil {
+		u.reportTransport(true, err)
 		return nil, err
 	}
 	if uploadResponse.StatusCode < 200 || uploadResponse.StatusCode >= 300 {
@@ -366,6 +471,9 @@ func (u *OpenAIBackendAPI) Upload(ctx context.Context, data []byte, width int, h
 	uploadResponse.Body.Close()
 	response, err = u.request(ctx, http.MethodPost, "/backend-api/files/"+fileID+"/uploaded", map[string]any{}, nil)
 	if err != nil {
+		if limit := AsUploadLimit(err); limit != nil {
+			return nil, limit
+		}
 		return nil, err
 	}
 	response.Body.Close()
@@ -585,10 +693,17 @@ func (u *OpenAIBackendAPI) requestBody(ctx context.Context, method string, path 
 	if err != nil {
 		return nil, err
 	}
+	finish := func(int, error) {}
+	if u.tracer != nil {
+		finish = u.tracer.Step(requestStage(method, path), method, u.baseURL+strings.Split(path, "?")[0])
+	}
 	response, err := client.Do(req)
 	if err != nil {
+		finish(0, err)
+		u.reportTransport(false, err)
 		return nil, err
 	}
+	finish(response.StatusCode, nil)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		if response.StatusCode == http.StatusUnauthorized {
 			response.Body.Close()
@@ -596,7 +711,36 @@ func (u *OpenAIBackendAPI) requestBody(ctx context.Context, method string, path 
 		}
 		return nil, responseError(path, response)
 	}
+	if method == http.MethodPost && path == "/backend-api/f/conversation" {
+		u.accepted = true
+	}
 	return response, nil
+}
+
+func (u *OpenAIBackendAPI) reportTransport(resource bool, err error) {
+	if reporter, ok := u.proxy.(TransportReporter); ok && IsTransportError(err) {
+		reporter.ReportTransport(u.accountProxy, resource, err)
+	}
+}
+
+// requestStage 把请求路径映射为诊断阶段名称。
+func requestStage(method string, path string) string {
+	path = strings.Split(path, "?")[0]
+	switch {
+	case path == "/":
+		return "bootstrap"
+	case strings.HasSuffix(path, "/chat-requirements/prepare"):
+		return "requirements_prepare"
+	case strings.HasSuffix(path, "/chat-requirements/finalize"):
+		return "requirements_finalize"
+	case path == "/backend-api/f/conversation/prepare":
+		return "conversation_prepare"
+	case path == "/backend-api/f/conversation" && method == http.MethodPost:
+		return "conversation_submit"
+	case strings.HasPrefix(path, "/backend-api/files"):
+		return "file_upload"
+	}
+	return strings.TrimPrefix(path, "/backend-api/")
 }
 
 // applyHeaders sets the browser-shaped headers the ChatGPT backend expects.

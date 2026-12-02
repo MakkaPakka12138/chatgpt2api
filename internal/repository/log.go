@@ -17,12 +17,18 @@ type Log struct {
 
 func (Log) TableName() string { return "logs" }
 
-func (r *Repository) Logs(ctx context.Context, startDate string, endDate string, page int, pageSize int) ([]Log, int64, error) {
+// Logs 按时间范围分页。startAt/endBefore 是浏览器按本地日期换算出的 UTC 时刻，
+// 结束边界为排他边界；旧的 start_date/end_date 参数继续兼容。
+func (r *Repository) Logs(ctx context.Context, startDate string, endDate string, startAt *time.Time, endBefore *time.Time, page int, pageSize int) ([]Log, int64, error) {
 	db := r.db.WithContext(ctx).Model(&Log{})
-	if startDate != "" {
+	if startAt != nil {
+		db = db.Where("time >= ?", startAt.UTC())
+	} else if startDate != "" {
 		db = db.Where("time >= ?", startDate)
 	}
-	if endDate != "" {
+	if endBefore != nil {
+		db = db.Where("time < ?", endBefore.UTC())
+	} else if endDate != "" {
 		end, err := time.Parse("2006-01-02", endDate)
 		if err != nil {
 			return nil, 0, err

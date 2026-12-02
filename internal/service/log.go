@@ -23,20 +23,23 @@ type CallLog struct {
 }
 
 func NewLogService(repo *repository.Repository) *LogService { return &LogService{repo: repo} }
-func (s *LogService) List(ctx context.Context, startDate string, endDate string, page int, pageSize int) ([]repository.Log, int64, error) {
-	return s.repo.Logs(ctx, startDate, endDate, page, pageSize)
+func (s *LogService) List(ctx context.Context, startDate string, endDate string, startAt *time.Time, endBefore *time.Time, page int, pageSize int) ([]repository.Log, int64, error) {
+	return s.repo.Logs(ctx, startDate, endDate, startAt, endBefore, page, pageSize)
 }
 
 func (s *LogService) Create(ctx context.Context, summary string, detail map[string]any) (repository.Log, error) {
-	item := repository.Log{ID: uuid.NewString()[:32], Time: time.Now(), Summary: summary, Detail: detail}
+	item := repository.Log{ID: uuid.NewString()[:32], Time: time.Now().UTC(), Summary: summary, Detail: detail}
 	return item, s.repo.SaveLog(ctx, item)
 }
+
+// logStamp 统一使用带时区的 UTC 时间，前端按浏览器时区显示。
+func logStamp(value time.Time) string { return value.UTC().Format(time.RFC3339) }
 
 func (s *LogService) NewCallLog(identity Identity, endpoint string, model string, summary string, requestText string, started time.Time) *CallLog {
 	if started.IsZero() {
 		started = time.Now()
 	}
-	stamp := started.Format("2006-01-02 15:04:05")
+	stamp := logStamp(started)
 	events := []map[string]any{{"time": stamp, "elapsed_ms": int64(0), "message": "调用已接收"}}
 	detail := map[string]any{"key_id": identity.ID, "key_name": identity.Name, "role": identity.Role, "endpoint": endpoint, "model": model, "started_at": stamp, "updated_at": stamp, "duration_ms": int64(0), "status": "running", "stage": "调用已接收", "events": events}
 	if requestText != "" {
@@ -64,7 +67,7 @@ func (l *CallLog) Add(message string, detail map[string]any) {
 		return
 	}
 	now := time.Now()
-	event := map[string]any{"time": now.Format("2006-01-02 15:04:05"), "elapsed_ms": time.Since(l.started).Milliseconds(), "message": message}
+	event := map[string]any{"time": logStamp(now), "elapsed_ms": time.Since(l.started).Milliseconds(), "message": message}
 	if len(detail) > 0 {
 		event["detail"] = detail
 	}
@@ -85,7 +88,7 @@ func (l *CallLog) Update(detail map[string]any) {
 	for key, value := range detail {
 		l.detail[key] = value
 	}
-	l.detail["updated_at"], l.detail["duration_ms"] = time.Now().Format("2006-01-02 15:04:05"), time.Since(l.started).Milliseconds()
+	l.detail["updated_at"], l.detail["duration_ms"] = logStamp(time.Now()), time.Since(l.started).Milliseconds()
 }
 
 func (l *CallLog) Save(suffix string, status string, detail map[string]any) {
@@ -102,7 +105,7 @@ func (l *CallLog) Save(suffix string, status string, detail map[string]any) {
 		l.detail[key] = value
 	}
 	now := time.Now()
-	event := map[string]any{"time": now.Format("2006-01-02 15:04:05"), "elapsed_ms": time.Since(l.started).Milliseconds(), "message": suffix}
+	event := map[string]any{"time": logStamp(now), "elapsed_ms": time.Since(l.started).Milliseconds(), "message": suffix}
 	l.events = append(l.events, event)
 	l.detail["ended_at"], l.detail["updated_at"], l.detail["duration_ms"], l.detail["status"], l.detail["stage"], l.detail["events"] = event["time"], event["time"], event["elapsed_ms"], status, suffix, l.events
 	l.persist(l.summary + suffix)

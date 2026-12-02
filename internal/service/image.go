@@ -80,7 +80,7 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string) (S
 	if local && webdav {
 		storage = "both"
 	}
-	item := repository.File{Path: rel, Kind: "image", Name: filepath.Base(rel), Date: now.Format("2006-01-02"), Size: int64(len(data)), ContentType: "image/png", Storage: storage, Local: local, WebDAV: webdav, RemoteURL: remote, Width: width, Height: height, CreatedAt: now.Format("2006-01-02 15:04:05")}
+	item := repository.File{Path: rel, Kind: "image", Name: filepath.Base(rel), Date: now.Format("2006-01-02"), Size: int64(len(data)), ContentType: "image/png", Storage: storage, Local: local, WebDAV: webdav, RemoteURL: remote, Width: width, Height: height, CreatedAt: now.UTC().Format(time.RFC3339)}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.repo.SaveFile(ctx, item); err != nil {
@@ -153,7 +153,7 @@ func (s *ImageService) LocalPath(rel string) (string, error) {
 	return path, nil
 }
 
-func (s *ImageService) List(ctx context.Context, baseURL string, query string, startDate string, endDate string) ([]map[string]any, error) {
+func (s *ImageService) List(ctx context.Context, baseURL string, query string, startDate string, endDate string, timeRange TimeRange) ([]map[string]any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	items, err := s.repo.Files(ctx, "image")
@@ -206,7 +206,14 @@ func (s *ImageService) List(ctx context.Context, baseURL string, query string, s
 		}
 		items = append(items, item)
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt > items[j].CreatedAt })
+	sort.SliceStable(items, func(i, j int) bool {
+		left, leftOK := parseServerTime(items[i].CreatedAt)
+		right, rightOK := parseServerTime(items[j].CreatedAt)
+		if leftOK && rightOK {
+			return left.After(right)
+		}
+		return items[i].CreatedAt > items[j].CreatedAt
+	})
 	result := []map[string]any{}
 	apiBase := s.config.BaseURL
 	if apiBase == "" {
@@ -214,7 +221,7 @@ func (s *ImageService) List(ctx context.Context, baseURL string, query string, s
 	}
 	public := s.config.Image.Storage.PublicBaseURL
 	for _, item := range items {
-		if query != "" && !strings.Contains(item.Name, query) || startDate != "" && item.Date < startDate || endDate != "" && item.Date > endDate {
+		if query != "" && !strings.Contains(item.Name, query) || startDate != "" && item.Date < startDate || endDate != "" && item.Date > endDate || !timeRange.Contains(item.CreatedAt) {
 			continue
 		}
 		imageURL := strings.TrimSuffix(apiBase, "/") + "/images/" + item.Path
@@ -254,9 +261,9 @@ func (s *ImageService) Delete(ctx context.Context, rel string) (bool, error) {
 	return removed, nil
 }
 
-func (s *ImageService) DeleteMatching(ctx context.Context, paths []string, query string, startDate string, endDate string, all bool) (int, error) {
+func (s *ImageService) DeleteMatching(ctx context.Context, paths []string, query string, startDate string, endDate string, timeRange TimeRange, all bool) (int, error) {
 	if all {
-		items, err := s.List(ctx, "", query, startDate, endDate)
+		items, err := s.List(ctx, "", query, startDate, endDate, timeRange)
 		if err != nil {
 			return 0, err
 		}
@@ -568,7 +575,7 @@ func localFile(rel string, path string, info os.FileInfo) repository.File {
 		}
 		file.Close()
 	}
-	return repository.File{Path: filepath.ToSlash(rel), Kind: "image", Name: filepath.Base(rel), Date: date, Size: info.Size(), Storage: "local", Local: true, Width: width, Height: height, CreatedAt: info.ModTime().Format("2006-01-02 15:04:05")}
+	return repository.File{Path: filepath.ToSlash(rel), Kind: "image", Name: filepath.Base(rel), Date: date, Size: info.Size(), Storage: "local", Local: true, Width: width, Height: height, CreatedAt: info.ModTime().UTC().Format(time.RFC3339)}
 }
 func isImagePath(path string) bool {
 	name := filepath.Base(path)

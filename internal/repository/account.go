@@ -31,12 +31,31 @@ type Account struct {
 	LastError     *string `gorm:"type:text"`
 	CreatedAt     string  `gorm:"size:32;not null"`
 	ImageInflight int     `gorm:"not null;default:0"`
+	// 网页端文件上传额度与生图额度分开记录；nil 表示上游未返回，未知
+	UploadRemaining    *int    `gorm:"column:upload_remaining"`
+	UploadResetAt      *string `gorm:"size:64"`
+	UploadBlockedUntil *string `gorm:"size:64"`
+	UploadLastError    *string `gorm:"type:text"`
+	// 自动隔离：移出调度池但保留全部凭据，等待在异常账号页验证恢复或手动删除
+	QuarantinedAt    *string `gorm:"size:64;index"`
+	QuarantineEvent  *string `gorm:"size:64"`
+	QuarantineReason *string `gorm:"type:text"`
 }
 
 func (Account) TableName() string { return "accounts" }
 
+const (
+	StatusNormal   = "正常"
+	StatusLimited  = "限流"
+	StatusAbnormal = "异常"
+	StatusDisabled = "禁用"
+)
+
+// notQuarantined 限定在调度池内的账号。
+func notQuarantined(db *gorm.DB) *gorm.DB { return db.Where("quarantined_at IS NULL") }
+
 func (r *Repository) AccountPage(ctx context.Context, page int, pageSize int, query string, accountType string, status string) ([]Account, int64, []string, error) {
-	db := r.db.WithContext(ctx).Model(&Account{})
+	db := notQuarantined(r.db.WithContext(ctx).Model(&Account{}))
 	if query != "" {
 		operator := "LIKE"
 		if r.db.Dialector.Name() == "postgres" {
@@ -59,16 +78,66 @@ func (r *Repository) AccountPage(ctx context.Context, page int, pageSize int, qu
 		return nil, 0, nil, err
 	}
 	var types []string
-	if err := r.db.WithContext(ctx).Model(&Account{}).Distinct().Order("type").Pluck("type", &types).Error; err != nil {
+	if err := notQuarantined(r.db.WithContext(ctx).Model(&Account{})).Distinct().Order("type").Pluck("type", &types).Error; err != nil {
 		return nil, 0, nil, err
 	}
 	return items, total, types, nil
 }
 
+// Accounts 返回调度池内（未隔离）的全部账号。
 func (r *Repository) Accounts(ctx context.Context) ([]Account, error) {
 	var items []Account
-	err := r.db.WithContext(ctx).Order("id").Find(&items).Error
+	err := notQuarantined(r.db.WithContext(ctx)).Order("id").Find(&items).Error
 	return items, err
+}
+
+// QuarantinedCount 返回被自动隔离、保留在异常列表中的账号数。
+func (r *Repository) QuarantinedCount(ctx context.Context) (int64, error) {
+	var count int64
+	err := r.db.WithContext(ctx).Model(&Account{}).Where("quarantined_at IS NOT NULL").Count(&count).Error
+	return count, err
+}
+
+// AbnormalAccounts 返回已隔离以及仍在号池中但被标为异常的账号。
+func (r *Repository) AbnormalAccounts(ctx context.Context) ([]Account, error) {
+	var items []Account
+	err := r.db.WithContext(ctx).Where("quarantined_at IS NOT NULL OR status = ?", StatusAbnormal).Order("id").Find(&items).Error
+	return items, err
+}
+
+// QuarantineAccount 把账号移出调度池，保留凭据与原有资料。
+func (r *Repository) QuarantineAccount(ctx context.Context, email string, event string, reason string, now string) (bool, error) {
+	result := r.db.WithContext(ctx).Model(&Account{}).Where("email = ?", email).Updates(map[string]any{
+		"status": StatusAbnormal, "quota": 0, "image_inflight": 0,
+		"quarantined_at": now, "quarantine_event": event, "quarantine_reason": reason,
+	})
+	return result.RowsAffected > 0, result.Error
+}
+
+// ClearQuarantine 把隔离账号放回号池；调用方负责状态，验证通过前保持异常。
+func (r *Repository) ClearQuarantine(ctx context.Context, email string, values map[string]any) error {
+	if values == nil {
+		values = map[string]any{}
+	}
+	values["quarantined_at"], values["quarantine_event"], values["quarantine_reason"] = nil, nil, nil
+	return r.db.WithContext(ctx).Model(&Account{}).Where("email = ?", email).Updates(values).Error
+}
+
+// DeleteAbnormalAccounts 只删除仍处于隔离或异常状态的记录，保护已恢复的正常账号。
+func (r *Repository) DeleteAbnormalAccounts(ctx context.Context, emails []string) (int64, error) {
+	result := r.db.WithContext(ctx).Where("email IN ? AND (quarantined_at IS NOT NULL OR status = ?)", emails, StatusAbnormal).Delete(&Account{})
+	return result.RowsAffected, result.Error
+}
+
+// ReserveUpload 原子地预占一次已知上传额度；额度未知时不预占。
+func (r *Repository) ReserveUpload(ctx context.Context, email string) (bool, error) {
+	result := r.db.WithContext(ctx).Model(&Account{}).Where("email = ? AND upload_remaining IS NOT NULL AND upload_remaining > 0", email).Update("upload_remaining", gorm.Expr("upload_remaining - 1"))
+	return result.RowsAffected > 0, result.Error
+}
+
+// RestoreUpload 归还一次未实际创建文件的预占额度。
+func (r *Repository) RestoreUpload(ctx context.Context, email string) error {
+	return r.db.WithContext(ctx).Model(&Account{}).Where("email = ? AND upload_remaining IS NOT NULL", email).Update("upload_remaining", gorm.Expr("upload_remaining + 1")).Error
 }
 
 func (r *Repository) AccountTypeCounts(ctx context.Context) (map[string]int64, error) {
@@ -76,7 +145,7 @@ func (r *Repository) AccountTypeCounts(ctx context.Context) (map[string]int64, e
 		Type  string
 		Count int64
 	}
-	if err := r.db.WithContext(ctx).Model(&Account{}).Select("type, count(*) AS count").Where("status NOT IN ?", []string{"禁用", "异常"}).Group("type").Scan(&rows).Error; err != nil {
+	if err := notQuarantined(r.db.WithContext(ctx).Model(&Account{})).Select("type, count(*) AS count").Where("status NOT IN ?", []string{"禁用", "异常"}).Group("type").Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	result := make(map[string]int64, len(rows))
@@ -88,21 +157,26 @@ func (r *Repository) AccountTypeCounts(ctx context.Context) (map[string]int64, e
 
 func (r *Repository) ActiveAccounts(ctx context.Context) ([]Account, error) {
 	var items []Account
-	err := r.db.WithContext(ctx).Where("status NOT IN ?", []string{"禁用", "异常"}).Order("id").Find(&items).Error
+	err := notQuarantined(r.db.WithContext(ctx)).Where("status NOT IN ?", []string{"禁用", "异常"}).Order("id").Find(&items).Error
 	return items, err
 }
 
-// NextTextAccount 取最久未使用的可用账号；types 为 nil 表示不限套餐
-func (r *Repository) NextTextAccount(ctx context.Context, types []string, excludedEmails []string) (Account, error) {
-	db := r.db.WithContext(ctx).Where("access_token <> '' AND status NOT IN ?", []string{"禁用", "异常"})
+// NextTextAccount 轮询模式取最久未使用的可用账号，顺序模式取存储顺序最前的可用账号；
+// types 为 nil 表示不限套餐
+func (r *Repository) NextTextAccount(ctx context.Context, types []string, excludedEmails []string, sequential bool) (Account, error) {
+	db := notQuarantined(r.db.WithContext(ctx)).Where("access_token <> '' AND status NOT IN ?", []string{"禁用", "异常"})
 	if types != nil {
 		db = db.Where("type IN ?", types)
 	}
 	if len(excludedEmails) > 0 {
 		db = db.Where("email NOT IN ?", excludedEmails)
 	}
+	order := "COALESCE(last_used_at, '') ASC, id ASC"
+	if sequential {
+		order = "id ASC"
+	}
 	var item Account
-	if err := db.Order("COALESCE(last_used_at, '') ASC, id ASC").First(&item).Error; err != nil {
+	if err := db.Order(order).First(&item).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return Account{}, ErrNotFound
 		}
@@ -207,73 +281,46 @@ func (r *Repository) TouchAccount(ctx context.Context, email string, now string)
 	return nil
 }
 
-func (r *Repository) AcquireImageAccount(ctx context.Context, routes []string, plans []string, concurrency int, attempted map[string]bool) (Account, bool, error) {
-	var candidates []Account
-	db := r.db.WithContext(ctx).Where("status = ? AND quota > 0", "正常")
-	webRoute := slices.Contains(routes, "web")
-	if !webRoute {
-		db = db.Where("is_codex = ?", true)
-	}
-	if len(plans) > 0 {
-		db = db.Where("type IN ?", plans)
-	}
-	if err := db.Select("id", "email").Order("last_used_at ASC, id ASC").Limit(100).Find(&candidates).Error; err != nil {
-		return Account{}, false, err
-	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	for _, candidate := range candidates {
-		if attempted[*candidate.Email] {
-			continue
-		}
-		claim := r.db.WithContext(ctx).Model(&Account{}).Where(
-			"id = ? AND status = ? AND quota > 0 AND image_inflight < ?",
-			candidate.ID, "正常", concurrency,
-		)
-		if !webRoute {
-			claim = claim.Where("is_codex = ?", true)
-		}
-		if len(plans) > 0 {
-			claim = claim.Where("type IN ?", plans)
-		}
-		result := claim.Updates(map[string]any{"image_inflight": gorm.Expr("image_inflight + ?", 1), "last_used_at": now})
-		if result.Error != nil {
-			return Account{}, false, result.Error
-		}
-		if result.RowsAffected == 0 {
-			continue
-		}
-		item, err := r.AccountByID(ctx, candidate.ID)
-		if err != nil {
-			return Account{}, false, err
-		}
-		return item, true, nil
-	}
-	return Account{}, false, nil
-}
-
-// ImageAccountAvailable 判断是否还有本次请求未尝试过、当前可用的图片账号。
-// 被并发占满但仍能轮到的账号算可用（调用方应继续等待）；已尝试过的账号不算，
-// 避免账号都试过一遍后还在空转。
-func (r *Repository) ImageAccountAvailable(ctx context.Context, routes []string, plans []string, attempted map[string]bool) (bool, error) {
-	db := r.db.WithContext(ctx).Model(&Account{}).Where("status = ? AND quota > 0", "正常")
+func imageAccountScope(db *gorm.DB, routes []string, plans []string) *gorm.DB {
+	db = notQuarantined(db).Where("status = ? AND quota > 0", StatusNormal)
 	if !slices.Contains(routes, "web") {
 		db = db.Where("is_codex = ?", true)
 	}
 	if len(plans) > 0 {
 		db = db.Where("type IN ?", plans)
 	}
-	if len(attempted) > 0 {
-		emails := make([]string, 0, len(attempted))
-		for email := range attempted {
-			emails = append(emails, email)
-		}
-		db = db.Where("email NOT IN ?", emails)
+	return db
+}
+
+// ImageCandidates 返回有生图额度、未尝试过的账号，包括并发已满的账号。
+// 顺序模式按存储顺序，轮询模式按最久未使用排序；上传额度分层由调用方处理。
+func (r *Repository) ImageCandidates(ctx context.Context, routes []string, plans []string, excludedEmails []string, sequential bool) ([]Account, error) {
+	db := imageAccountScope(r.db.WithContext(ctx), routes, plans)
+	if len(excludedEmails) > 0 {
+		db = db.Where("email NOT IN ?", excludedEmails)
 	}
-	var count int64
-	if err := db.Count(&count).Error; err != nil {
-		return false, err
+	order := "COALESCE(last_used_at, '') ASC, id ASC"
+	if sequential {
+		order = "id ASC"
 	}
-	return count > 0, nil
+	var items []Account
+	err := db.Order(order).Limit(500).Find(&items).Error
+	return items, err
+}
+
+// ClaimImageAccount 在并发槽位未满时原子地占用一个槽位。
+func (r *Repository) ClaimImageAccount(ctx context.Context, id int64, routes []string, plans []string, concurrency int) (Account, bool, error) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	claim := imageAccountScope(r.db.WithContext(ctx).Model(&Account{}), routes, plans).Where("id = ? AND image_inflight < ?", id, concurrency)
+	result := claim.Updates(map[string]any{"image_inflight": gorm.Expr("image_inflight + ?", 1), "last_used_at": now})
+	if result.Error != nil || result.RowsAffected == 0 {
+		return Account{}, false, result.Error
+	}
+	item, err := r.AccountByID(ctx, id)
+	if err != nil {
+		return Account{}, false, err
+	}
+	return item, true, nil
 }
 
 func (r *Repository) ReleaseImageAccount(ctx context.Context, email string, success bool, now string) (Account, error) {
@@ -314,14 +361,18 @@ func (r *Repository) AccountSummary(ctx context.Context) (map[string]int64, erro
 		Count  int64
 		Quota  int64
 	}
-	if err := r.db.WithContext(ctx).Model(&Account{}).Select("status, count(*) AS count, coalesce(sum(remaining), 0) AS quota").Group("status").Scan(&rows).Error; err != nil {
+	if err := notQuarantined(r.db.WithContext(ctx).Model(&Account{})).Select("status, count(*) AS count, coalesce(sum(remaining), 0) AS quota").Group("status").Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	var inflight int64
-	if err := r.db.WithContext(ctx).Model(&Account{}).Select("coalesce(sum(image_inflight), 0)").Scan(&inflight).Error; err != nil {
+	if err := notQuarantined(r.db.WithContext(ctx).Model(&Account{})).Select("coalesce(sum(image_inflight), 0)").Scan(&inflight).Error; err != nil {
 		return nil, err
 	}
-	result := map[string]int64{"total": 0, "active": 0, "limited": 0, "abnormal": 0, "disabled": 0, "quota": 0, "inflight": inflight}
+	quarantined, err := r.QuarantinedCount(ctx)
+	if err != nil {
+		return nil, err
+	}
+	result := map[string]int64{"total": 0, "active": 0, "limited": 0, "abnormal": 0, "disabled": 0, "quota": 0, "inflight": inflight, "quarantined": quarantined}
 	for _, row := range rows {
 		result["total"] += row.Count
 		switch row.Status {

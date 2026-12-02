@@ -1,0 +1,13 @@
+# Run with the EXISTING server deployment's docker-compose.yml.
+# Builds the Go fork and mounts a NEW data directory and config.yaml, so the
+# previous (Python, JSON storage) data/ and config.json stay untouched for rollback.
+# Compose merges volumes by container path: ./data-v2 replaces ./data at /app/data.
+services:
+  app:
+    image: chatgpt2api-fork:go-20261203
+    build:
+      context: /home/server/code/chatgpt2api-fork
+      dockerfile: Dockerfile
+    volumes:
+      - ./data-v2:/app/data
+      - ./config.yaml:/app/config.yaml

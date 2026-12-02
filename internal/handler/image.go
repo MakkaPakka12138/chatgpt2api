@@ -73,7 +73,12 @@ func (h *ImageHandler) thumbnail(c *gin.Context) {
 	c.File(path)
 }
 func (h *ImageHandler) list(c *gin.Context) {
-	items, err := h.service.List(c.Request.Context(), requestBaseURL(c), c.Query("query"), c.Query("start_date"), c.Query("end_date"))
+	timeRange, err := service.ParseTimeRange(c.Query("start_at"), c.Query("end_before"))
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	items, err := h.service.List(c.Request.Context(), requestBaseURL(c), c.Query("query"), c.Query("start_date"), c.Query("end_date"), timeRange)
 	groups := []gin.H{}
 	grouped := map[string][]map[string]any{}
 	order := []string{}
@@ -95,7 +100,12 @@ func (h *ImageHandler) delete(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
-	removed, err := h.service.DeleteMatching(c.Request.Context(), body.Paths, body.Query, body.StartDate, body.EndDate, body.All)
+	timeRange, err := service.ParseTimeRange(body.StartAt, body.EndBefore)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	removed, err := h.service.DeleteMatching(c.Request.Context(), body.Paths, body.Query, body.StartDate, body.EndDate, timeRange, body.All)
 	writeResult(c, gin.H{"removed": removed}, err)
 }
 func (h *ImageHandler) zip(c *gin.Context) {
@@ -167,6 +177,8 @@ type DeleteImagesRequest struct {
 	Query     string   `json:"query"`
 	StartDate string   `json:"start_date"`
 	EndDate   string   `json:"end_date"`
+	StartAt   string   `json:"start_at"`
+	EndBefore string   `json:"end_before"`
 	All       bool     `json:"all_matching"`
 }
 type DownloadImagesRequest struct {

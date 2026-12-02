@@ -23,6 +23,7 @@ import (
 
 	"github.com/basketikun/chatgpt2api/internal/config"
 	"github.com/basketikun/chatgpt2api/internal/protocol"
+	"github.com/basketikun/chatgpt2api/internal/repository"
 	chatgpt "github.com/basketikun/chatgpt2api/internal/upstream"
 	"github.com/disintegration/imaging"
 )
@@ -36,7 +37,12 @@ type AIService struct {
 	config   *config.Config
 	cacheMu  sync.Mutex
 	cache    map[string]cachedProtocol
+	cleanup  *ReferenceCleanup
 }
+
+// SetCleanup 接入参考图会话的延迟清理队列。
+func (s *AIService) SetCleanup(cleanup *ReferenceCleanup) { s.cleanup = cleanup }
+
 type cachedProtocol struct {
 	Value     json.RawMessage
 	ExpiresAt time.Time
@@ -73,6 +79,8 @@ type ImageError struct {
 	Param          any
 	ConversationID string
 	AccountEmail   string
+	// Selection 是选号诊断，只写入管理员日志，不出现在公开 API 响应中
+	Selection map[string]any
 }
 
 func (e *ImageError) Error() string { return e.Err.Error() }
@@ -107,11 +115,19 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 		accountTypes = allowed
 	}
 	attempted, conversationID, email := map[string]bool{}, "", ""
+	trace := NewNetworkTrace()
+	callLog.Update(map[string]any{"request_id": trace.RequestID})
+	networkRetryUsed, nextToken := false, ""
 	for {
-		token, tokenErr := s.accounts.TextTokenForModel(ctx, attempted, accountTypes, backendModel)
-		if tokenErr != nil {
-			err = tokenErr
-			break
+		token := nextToken
+		nextToken = ""
+		if token == "" {
+			selected, tokenErr := s.accounts.TextTokenForModel(ctx, attempted, accountTypes, backendModel)
+			if tokenErr != nil {
+				err = tokenErr
+				break
+			}
+			token = selected
 		}
 		attempted[token] = true
 		account, accountErr := s.accounts.Account(ctx, token)
@@ -125,11 +141,18 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 		}
 		callLog.Update(map[string]any{"account_email": email})
 		callLog.Add("已选择上游账号", map[string]any{"account_email": email})
-		client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID)
+		attempt := trace.StartAttempt(token)
+		proxyAddress, proxySource, poolID := s.proxy.AccountRoute(account)
+		attempt.Set(map[string]any{"account_email": email, "proxy": proxyAddress, "proxy_source": proxySource, "proxy_pool_id": poolID, "tls_verify": true, "stage": "client_setup"})
+		client := chatgpt.NewOpenAIBackendAPI(token, s.proxy.AccountProxy(account), s.proxy, s.config).WithAccountID(account.AccountID).WithTracer(attempt)
 		emitted := false
+		started := time.Now()
 		callLog.Add("开始准备上游请求", map[string]any{"model": backendModel, "thinking_effort": effort, "search": search})
 		raw, clean := "", ""
 		conversationID, err = client.StartConversation(ctx, messages, backendModel, effort, nil, search, func(value string) error {
+			if !emitted {
+				attempt.Set(map[string]any{"first_delta_ms": time.Since(started).Milliseconds()})
+			}
 			emitted = true
 			if search {
 				raw += value
@@ -149,32 +172,70 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 			}
 			return nil
 		})
+		if conversationID != "" {
+			attempt.Set(map[string]any{"conversation_id": conversationID})
+		}
 		if err == nil {
+			attempt.Set(map[string]any{"status": "success"})
+			attempt.Finish(trace.RequestID)
 			s.accounts.MarkTextUsed(ctx, token)
 			if s.config.Account.RemoveConversation && conversationID != "" {
 				client.DeleteConversation(context.Background(), conversationID)
 			}
 			break
 		}
+		accepted := client.ConversationAccepted()
+		attempt.Set(map[string]any{"status": "failed", "error_category": chatgpt.ErrorCategory(err), "error_type": fmt.Sprintf("%T", err), "error": redactDiagnostic(err.Error(), 600, token), "reply_started": emitted, "conversation_accepted": accepted})
+		// 只有建立连接阶段的失败（DNS、拒绝连接、代理/TLS 握手）能确定上游没收到请求：
+		// 未输出文字、上游未接受对话时，以原账号新建连接重试一次。读取超时、连接重置、
+		// HTTP 错误和已接受的对话都不重放，避免重复执行。
+		if !emitted && !accepted && chatgpt.IsConnectionSetupError(err) && !networkRetryUsed && ctx.Err() == nil {
+			networkRetryUsed = true
+			attempt.Set(map[string]any{"retry_action": "reconnect", "retry_wait_ms": 1000})
+			attempt.Finish(trace.RequestID)
+			callLog.Add("上游连接失败，重新连接", map[string]any{"error": redactDiagnostic(err.Error(), 300, token)})
+			select {
+			case <-ctx.Done():
+				err = ctx.Err()
+			case <-time.After(time.Second):
+				nextToken = token
+				continue
+			}
+			break
+		}
+		action := "stop"
+		if emitted {
+			action = "stop_reply_started"
+		} else if accepted {
+			action = "stop_upstream_accepted"
+		} else if invalidTokenError(err) {
+			action = "refresh_or_switch_account"
+		}
+		attempt.Set(map[string]any{"retry_action": action})
+		attempt.Finish(trace.RequestID)
 		s.accounts.RecordTextError(ctx, token, err)
-		callLog.Add("上游调用失败", map[string]any{"error": err.Error(), "response_started": emitted})
-		if emitted || !invalidTokenError(err) {
+		callLog.Add("上游调用失败", map[string]any{"error": redactDiagnostic(err.Error(), 600, token), "response_started": emitted})
+		if emitted || accepted || !invalidTokenError(err) {
 			break
 		}
 		refreshed, refreshErr := s.accounts.RefreshToken(ctx, token, true)
 		if refreshErr == nil && refreshed != "" && refreshed != token && !attempted[refreshed] {
+			nextToken = refreshed
 			continue
 		}
-		s.accounts.RemoveInvalid(ctx, token)
+		s.accounts.RemoveInvalid(ctx, token, "text_stream", err.Error())
 	}
 	if err == nil {
 		callLog.Update(map[string]any{"conversation_id": conversationID})
 		callLog.Add("上游 SSE 已完成", map[string]any{"conversation_id": conversationID, "output_chars": output.Len()})
 	}
+	detail := trace.Fields()
+	detail["account_email"], detail["conversation_id"] = email, conversationID
 	if err != nil {
-		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error(), "account_email": email, "conversation_id": conversationID})
+		detail["error"] = redactDiagnostic(err.Error(), 2000)
+		callLog.Save("调用失败", "failed", detail)
 	} else {
-		callLog.Save("调用完成", "success", map[string]any{"account_email": email, "conversation_id": conversationID})
+		callLog.Save("调用完成", "success", detail)
 	}
 	return output.String(), err
 }
@@ -260,40 +321,140 @@ func (s *AIService) StoreProtocol(key string, stream bool, value any) {
 	s.cache[key] = cachedProtocol{Value: data, ExpiresAt: now.Add(time.Duration(s.config.Cache.TTLSeconds) * time.Second)}
 }
 
-// generateImage 选一个账号生成一张图；retryable 表示换号重试可能成功（内容违规和没有可用额度不会重试）。
-func (s *AIService) generateImage(ctx context.Context, request ImageRequest, callLog *CallLog, index int) (ImageResult, bool, error) {
-	token, err := s.accounts.ImageToken(ctx, callLog.identity.Routes, callLog.identity.Plans)
-	if err != nil {
-		return ImageResult{}, false, newImageError(err)
+type imageRetry int
+
+const (
+	retryNone    imageRetry = iota
+	retryAccount            // 换号重试，计入 image.account_retries
+	retryRecover            // 上传上限换号或参考图缓存失效后的补救重试，各最多一次
+)
+
+// imageAttempt 是同一张图跨重试共享的状态。
+type imageAttempt struct {
+	excluded      map[string]bool
+	preferred     string
+	uploadRetries int
+	cacheRetries  int
+	uploadErr     *chatgpt.UploadLimitError
+}
+
+// referenceSession 记录一次生成使用的参考图文件，结束后释放持有并安排会话清理。
+type referenceSession struct {
+	mu      sync.Mutex
+	fileIDs []string
+	reused  bool
+}
+
+func (r *referenceSession) add(fileID string, reused bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if fileID != "" {
+		r.fileIDs = append(r.fileIDs, fileID)
 	}
+	r.reused = r.reused || reused
+}
+
+func (r *referenceSession) snapshot() ([]string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string{}, r.fileIDs...), r.reused
+}
+
+// referenceUploader 让参考图上传走账号级缓存：命中时直接复用文件 ID，未命中时预占
+// 已知上传额度，实际创建文件才算消耗；上传上限错误会让账号进入上传冷却。
+func (s *AIService) referenceUploader(email string, client *chatgpt.OpenAIBackendAPI, session *referenceSession) chatgpt.UploadFunc {
+	return func(ctx context.Context, data []byte, width int, height int, contentType string, filename string) (map[string]any, error) {
+		result, reused, err := s.accounts.References().GetOrUpload(ctx, email, data, func() (map[string]any, error) {
+			reserved, err := s.accounts.ReserveUpload(ctx, email)
+			if err != nil {
+				return nil, err
+			}
+			created := false
+			result, err := client.UploadWithHook(ctx, data, width, height, contentType, filename, func() { created = true })
+			if limit := chatgpt.AsUploadLimit(err); limit != nil {
+				s.accounts.MarkUploadLimited(ctx, email, limit.Error(), limit.RetryAfter)
+			}
+			s.accounts.FinishUpload(ctx, email, reserved, created)
+			return result, err
+		})
+		if err != nil {
+			return nil, err
+		}
+		fileID, _ := result["file_id"].(string)
+		session.add(fileID, reused)
+		return result, nil
+	}
+}
+
+func referenceDigests(images [][]byte) []string {
+	result := make([]string, 0, len(images))
+	for _, image := range images {
+		result = append(result, ReferenceDigest(image))
+	}
+	return result
+}
+
+// generateImage 选一个账号生成一张图，返回值说明失败后是否值得重试以及重试类型。
+func (s *AIService) generateImage(ctx context.Context, request ImageRequest, callLog *CallLog, index int, state *imageAttempt) (ImageResult, imageRetry, error) {
+	webReferences := slices.Contains(callLog.identity.Routes, "web") && len(request.Images) > 0
+	digests := []string(nil)
+	if webReferences {
+		digests = referenceDigests(request.Images)
+	}
+	grant, err := s.accounts.ImageToken(ctx, ImageSelection{Routes: callLog.identity.Routes, Plans: callLog.identity.Plans, Digests: digests, Excluded: state.excluded, Preferred: state.preferred})
+	state.preferred = ""
+	if err != nil {
+		var selectionErr *AccountSelectionError
+		if state.uploadErr != nil && errors.As(err, &selectionErr) && selectionErr.Code == "insufficient_quota" {
+			return ImageResult{}, retryNone, &ImageError{Err: fmt.Errorf("%s；没有其他满足额度条件的账号可重试", state.uploadErr.Message), Status: 429, Type: "rate_limit_error", Code: "file_upload_limit"}
+		}
+		return ImageResult{}, retryNone, newImageError(err)
+	}
+	token := grant.Token
 	success := false
 	defer func() { s.accounts.ReleaseImageToken(context.Background(), token, success) }()
 	account, _ := s.accounts.Account(ctx, token)
 	codex := account.IsCodex && slices.Contains(callLog.identity.Routes, "codex")
-	email := ""
-	if account.Email != nil {
-		email = *account.Email
-	}
+	email := grant.Email
 	callLog.Update(map[string]any{"account_email": email})
-	callLog.Add("已选择上游账号", map[string]any{"account_email": email, "position": index})
+	callLog.Add("已选择上游账号", map[string]any{"account_email": email, "position": index, "upload_last_resort": grant.LastResort})
+	images, names, mimeTypes := request.Images, request.ImageNames, request.ImageMIMEs
+	if !codex && len(digests) > 0 {
+		// 最后兜底账号按“已缓存 + 剩余上传次数”从第 1 张开始保留参考图；少于 3 张不裁剪。
+		if keep := s.accounts.ReferenceKeepCount(ctx, email, digests); keep < len(digests) {
+			detail := map[string]any{"account_email": email, "kept": keep, "total": len(digests), "upload_remaining": uploadRemaining(account, time.Now()), "position": index}
+			if keep >= lastResortMinUploads {
+				images, names, mimeTypes = images[:keep], names[:min(keep, len(names))], mimeTypes[:min(keep, len(mimeTypes))]
+				callLog.Add("image_reference_truncated", detail)
+			} else {
+				callLog.Add("image_reference_truncation_skipped", detail)
+			}
+		}
+	}
 	var data []byte
 	conversationID := ""
+	session := &referenceSession{}
 	if codex {
 		encoded := make([]string, 0, len(request.Images))
 		for _, image := range request.Images {
 			encoded = append(encoded, base64.StdEncoding.EncodeToString(image))
 		}
 		callLog.Add("请求 Codex 图片生成", map[string]any{"position": index})
-		data, err = chatgpt.NewCodexAPI(token, chatgpt.CodexBaseURL, account.Proxy, s.proxy).WithAccountID(account.AccountID).StartImageGen(ctx, request.Prompt, s.config.Image.CodexModel, s.config.Image.CodexImageModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"))
+		data, err = chatgpt.NewCodexAPI(token, chatgpt.CodexBaseURL, s.proxy.AccountProxy(account), s.proxy).WithAccountID(account.AccountID).StartImageGen(ctx, request.Prompt, s.config.Image.CodexModel, s.config.Image.CodexImageModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"))
 		if err == nil {
 			callLog.Add("Codex 图片生成完成", map[string]any{"position": index})
 		}
 	} else {
-		client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID)
+		client := chatgpt.NewOpenAIBackendAPI(token, s.proxy.AccountProxy(account), s.proxy, s.config).WithAccountID(account.AccountID)
+		client.WithUploader(s.referenceUploader(email, client, session))
+		defer func() {
+			fileIDs, _ := session.snapshot()
+			s.accounts.References().Release(email, fileIDs)
+		}()
 		callLog.Add("请求上游对话", map[string]any{"position": index, "model": s.config.DefaultModel})
 		content := []any{map[string]any{"type": "text", "text": imagePrompt(request.Prompt, request.Size, request.Quality)}}
-		for imageIndex, image := range request.Images {
-			content = append(content, map[string]any{"type": "image", "data": image, "name": imageValue(request.ImageNames, imageIndex, "image.png"), "mime": imageValue(request.ImageMIMEs, imageIndex, "image/png")})
+		for imageIndex, image := range images {
+			content = append(content, map[string]any{"type": "image", "data": image, "name": imageValue(names, imageIndex, "image.png"), "mime": imageValue(mimeTypes, imageIndex, "image/png")})
 		}
 		message := map[string]any{"role": "user", "content": content}
 		if settings := imageGenerationSettings(request.Size); settings != nil {
@@ -322,22 +483,93 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 				data, err = client.Download(ctx, conversationID, ids[0])
 			}
 		}
+		if err == nil && s.config.Account.RemoveConversation && conversationID != "" {
+			s.removeImageConversation(email, token, account, conversationID, session)
+		}
 	}
 	if err != nil {
+		if retry, recovered := s.recoverImageError(ctx, err, email, len(digests) > 0, session, state, callLog, index); recovered != nil {
+			recovered.ConversationID, recovered.AccountEmail = conversationID, email
+			return ImageResult{}, retry, recovered
+		}
 		imageErr := newImageError(err)
 		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
-		return ImageResult{}, imageRetryable(imageErr), imageErr
+		retry := retryNone
+		if imageRetryable(imageErr) {
+			retry = retryAccount
+		}
+		return ImageResult{}, retry, imageErr
 	}
 	stored, err := s.images.Save(ctx, data, request.BaseURL)
 	if err != nil {
 		imageErr := newImageError(err)
 		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
-		return ImageResult{}, true, imageErr
+		return ImageResult{}, retryAccount, imageErr
 	}
 	result := ImageResult{B64: base64.StdEncoding.EncodeToString(data), URL: stored.URL, RevisedPrompt: request.Prompt}
 	callLog.Add("图片已保存", map[string]any{"position": index, "url": stored.URL})
 	success = true
-	return result, false, nil
+	return result, retryNone, nil
+}
+
+// recoverImageError 处理与参考图上传相关的失败：
+//   - 上传上限：账号进入上传冷却，排除后最多换号重试一次；
+//   - 命中缓存的参考图在 /f/conversation 返回空 500：清除本次文件缓存，原账号仍符合条件时
+//     优先复用，重新上传后最多重试一次；
+//   - 上游明确报告文件失效：清除该账号缓存，最多换号重试一次。
+//
+// 返回 nil 表示交给通用错误处理。
+func (s *AIService) recoverImageError(ctx context.Context, err error, email string, references bool, session *referenceSession, state *imageAttempt, callLog *CallLog, index int) (imageRetry, *ImageError) {
+	if limit := chatgpt.AsUploadLimit(err); limit != nil {
+		state.uploadErr = limit
+		state.excluded[email] = true
+		s.accounts.MarkUploadLimited(ctx, email, limit.Error(), limit.RetryAfter)
+		limited := &ImageError{Err: err, Status: 429, Type: "rate_limit_error", Code: "file_upload_limit"}
+		if state.uploadRetries < 1 {
+			state.uploadRetries++
+			callLog.Add("reference_upload_limit_retry", map[string]any{"account_email": email, "retry_after": limit.RetryAfter, "position": index})
+			return retryRecover, limited
+		}
+		return retryNone, limited
+	}
+	if !references {
+		return retryNone, nil
+	}
+	fileIDs, reused := session.snapshot()
+	var httpErr *chatgpt.UpstreamHTTPError
+	if errors.As(err, &httpErr) && reused && state.cacheRetries < 1 && httpErr.Context == "/backend-api/f/conversation" && httpErr.StatusCode == http.StatusInternalServerError && strings.TrimSpace(httpErr.Body) == "" {
+		state.cacheRetries++
+		s.accounts.References().Invalidate(email, fileIDs)
+		state.preferred = email
+		callLog.Add("reference_upload_cache_retry", map[string]any{"account_email": email, "reason": "cached_reference_empty_500", "retry_count": state.cacheRetries, "position": index})
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
+		return retryRecover, newImageError(err)
+	}
+	if httpErr != nil {
+		body := strings.ToLower(httpErr.Body)
+		if strings.Contains(body, "file_not_found") || strings.Contains(body, "invalid_file_id") || strings.Contains(body, "file_expired") {
+			s.accounts.References().Invalidate(email, nil)
+			if state.uploadRetries < 1 {
+				state.uploadRetries++
+				state.excluded[email] = true
+				return retryRecover, newImageError(err)
+			}
+		}
+	}
+	return retryNone, nil
+}
+
+// removeImageConversation 生成成功后删除上游会话。使用参考图的会话延迟到相关文件
+// 不再缓存、也没有请求持有后才删除，避免删除后复用旧文件 ID 得到空 500。
+func (s *AIService) removeImageConversation(email string, token string, account repository.Account, conversationID string, session *referenceSession) {
+	if fileIDs, _ := session.snapshot(); len(fileIDs) > 0 && s.cleanup != nil {
+		s.cleanup.Defer(context.Background(), email, conversationID, fileIDs)
+		return
+	}
+	go chatgpt.NewOpenAIBackendAPI(token, s.proxy.AccountProxy(account), s.proxy, s.config).WithAccountID(account.AccountID).DeleteConversation(context.Background(), conversationID)
 }
 
 func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *CallLog) ([]ImageResult, error) {
@@ -365,27 +597,42 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 		wait.Add(1)
 		go func(index int) {
 			defer wait.Done()
-			for attempt := 0; ; attempt++ {
-				result, retryable, err := s.generateImage(ctx, request, callLog, index)
+			state := &imageAttempt{excluded: map[string]bool{}}
+			for attempt := 0; ; {
+				result, retry, err := s.generateImage(ctx, request, callLog, index, state)
 				if err == nil {
 					results[index] = result
 					return
 				}
-				if !retryable || attempt >= s.config.Image.AccountRetries || ctx.Err() != nil {
+				if ctx.Err() != nil || retry == retryNone || retry == retryAccount && attempt >= s.config.Image.AccountRetries {
 					errs <- err
 					return
 				}
-				callLog.Add("更换账号重试", map[string]any{"position": index, "attempt": attempt + 1, "error": err.Error()})
+				if retry == retryAccount {
+					attempt++
+					callLog.Add("更换账号重试", map[string]any{"position": index, "attempt": attempt, "error": err.Error()})
+				}
 			}
 		}(index)
 	}
 	wait.Wait()
 	close(errs)
-	if err := <-errs; err != nil {
-		detail := map[string]any{"error": err.Error()}
+	// n > 1 时保留结构化错误；验证失败表示无法确认额度，不能被当成额度不足。
+	var selected error
+	for err := range errs {
+		var imageErr *ImageError
+		if selected == nil || errors.As(err, &imageErr) && imageErr.Code == "account_validation_failed" {
+			selected = err
+		}
+	}
+	if err := selected; err != nil {
+		detail := map[string]any{"error": redactDiagnostic(err.Error(), 2000)}
 		var imageErr *ImageError
 		if errors.As(err, &imageErr) {
-			detail["account_email"], detail["conversation_id"] = imageErr.AccountEmail, imageErr.ConversationID
+			detail["account_email"], detail["conversation_id"], detail["error_code"], detail["http_status"] = imageErr.AccountEmail, imageErr.ConversationID, imageErr.Code, imageErr.Status
+			if imageErr.Selection != nil {
+				detail["account_selection"] = imageErr.Selection
+			}
 		}
 		callLog.Save("调用失败", "failed", detail)
 		return nil, err
@@ -405,6 +652,13 @@ func newImageError(err error) *ImageError {
 	if errors.As(err, &imageErr) {
 		return imageErr
 	}
+	var selectionErr *AccountSelectionError
+	if errors.As(err, &selectionErr) {
+		return &ImageError{Err: selectionErr, Status: selectionErr.Status, Type: selectionErr.ErrorType(), Code: selectionErr.Code, Selection: selectionErr.Selection, AccountEmail: selectionErr.AccountEmail}
+	}
+	if limit := chatgpt.AsUploadLimit(err); limit != nil {
+		return &ImageError{Err: err, Status: 429, Type: "rate_limit_error", Code: "file_upload_limit"}
+	}
 	// 上游 prepare 接口对会话准备参数返回 400/422 时与账号无关，换号重试没有意义。
 	var upstreamErr *chatgpt.UpstreamHTTPError
 	if errors.As(err, &upstreamErr) && upstreamErr.Context == "/backend-api/f/conversation/prepare" && (upstreamErr.StatusCode == http.StatusBadRequest || upstreamErr.StatusCode == http.StatusUnprocessableEntity) {
@@ -422,7 +676,11 @@ func newImageError(err error) *ImageError {
 
 // imageRetryable 判断换账号重试是否有意义：内容违规和上游准备参数被拒绝都与账号无关。
 func imageRetryable(err *ImageError) bool {
-	return err.Code != "content_policy_violation" && err.Code != "upstream_prepare_rejected"
+	switch err.Code {
+	case "content_policy_violation", "upstream_prepare_rejected", "insufficient_quota", "account_validation_failed", "account_selection_exhausted", "file_upload_limit":
+		return false
+	}
+	return true
 }
 
 func imageValue(values []string, index int, fallback string) string {

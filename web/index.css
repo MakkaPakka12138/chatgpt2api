@@ -2158,6 +2158,20 @@ button.nav-item {
   font-weight: var(--weight-semibold);
 }
 
+/* 异常账号原因列：长错误文本按词换行，保留可读宽度 */
+.abnormal-reason {
+  min-width: calc(var(--space-12) * 5);
+  overflow-wrap: anywhere;
+}
+
+/* 同一设置分组内的小节标题（区块标题 14px） */
+.settings-subtitle {
+  margin-top: var(--space-6);
+  margin-bottom: var(--space-2);
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
+}
+
 .settings-alert {
   margin: var(--space-2) 0;
 }

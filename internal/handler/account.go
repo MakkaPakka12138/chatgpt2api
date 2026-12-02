@@ -10,10 +10,13 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-type AccountHandler struct{ service *service.AccountService }
+type AccountHandler struct {
+	service *service.AccountService
+	pool    *service.ProxyPoolService
+}
 
-func NewAccountHandler(service *service.AccountService) *AccountHandler {
-	return &AccountHandler{service: service}
+func NewAccountHandler(service *service.AccountService, pool *service.ProxyPoolService) *AccountHandler {
+	return &AccountHandler{service: service, pool: pool}
 }
 
 func (h *AccountHandler) RegisterRoutes(router *gin.RouterGroup) {
@@ -23,6 +26,9 @@ func (h *AccountHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.DELETE("/accounts", h.delete)
 	router.POST("/accounts/update", h.update)
 	router.POST("/accounts/quota/refresh", h.refreshQuota)
+	router.GET("/accounts/abnormal", h.abnormal)
+	router.POST("/accounts/abnormal/recover", h.recoverAbnormal)
+	router.DELETE("/accounts/abnormal", h.deleteAbnormal)
 }
 
 func (h *AccountHandler) list(c *gin.Context) {
@@ -34,9 +40,66 @@ func (h *AccountHandler) list(c *gin.Context) {
 	}
 	responses := make([]AccountResponse, 0, len(items))
 	for _, item := range items {
-		responses = append(responses, toAccountResponse(item))
+		responses = append(responses, h.response(c, item))
 	}
 	c.JSON(http.StatusOK, gin.H{"items": responses, "total": total, "page": page, "page_size": pageSize, "types": types})
+}
+
+func (h *AccountHandler) response(c *gin.Context, item repository.Account) AccountResponse {
+	result := toAccountResponse(item)
+	result.ProxyAssignment = h.pool.Describe(c.Request.Context(), item)
+	return result
+}
+
+func (h *AccountHandler) abnormal(c *gin.Context) {
+	items, err := h.service.AbnormalAccounts(c.Request.Context())
+	writeResult(c, gin.H{"items": items}, err)
+}
+
+func uniqueTokens(tokens []string) []string {
+	seen := map[string]bool{}
+	result := []string{}
+	for _, token := range tokens {
+		if token != "" && !seen[token] {
+			seen[token] = true
+			result = append(result, token)
+		}
+	}
+	return result
+}
+
+func (h *AccountHandler) recoverAbnormal(c *gin.Context) {
+	var body DeleteAccountsRequest
+	if err := c.ShouldBindJSON(&body); err != nil || len(uniqueTokens(body.Tokens)) == 0 || len(uniqueTokens(body.Tokens)) > 20 {
+		writeError(c, http.StatusBadRequest, errors.New("请指定 1 至 20 个异常账号"))
+		return
+	}
+	restored, failures, err := h.service.RecoverAbnormal(c.Request.Context(), uniqueTokens(body.Tokens))
+	if errors.Is(err, service.ErrRecoveryBusy) {
+		writeError(c, http.StatusConflict, err)
+		return
+	}
+	if err != nil {
+		writeResult(c, nil, err)
+		return
+	}
+	items, err := h.service.AbnormalAccounts(c.Request.Context())
+	writeResult(c, gin.H{"restored": restored, "errors": failures, "items": items}, err)
+}
+
+func (h *AccountHandler) deleteAbnormal(c *gin.Context) {
+	var body DeleteAccountsRequest
+	if err := c.ShouldBindJSON(&body); err != nil || len(uniqueTokens(body.Tokens)) == 0 {
+		writeError(c, http.StatusBadRequest, errors.New("请选择要删除的异常账号"))
+		return
+	}
+	removed, err := h.service.DeleteAbnormal(c.Request.Context(), uniqueTokens(body.Tokens))
+	if err != nil {
+		writeResult(c, nil, err)
+		return
+	}
+	items, err := h.service.AbnormalAccounts(c.Request.Context())
+	writeResult(c, gin.H{"removed": removed, "items": items}, err)
 }
 
 func (h *AccountHandler) summary(c *gin.Context) {
@@ -87,11 +150,16 @@ func (h *AccountHandler) update(c *gin.Context) {
 	if body.Proxy != nil {
 		values["proxy"] = *body.Proxy
 	}
-	if len(values) == 0 {
+	choice := body.ProxyPoolChoice
+	if choice == nil && body.Proxy != nil && *body.Proxy != "" {
+		legacy := "legacy"
+		choice = &legacy
+	}
+	if len(values) == 0 && choice == nil {
 		writeError(c, http.StatusBadRequest, errors.New("还没有检测到改动，请修改后再保存"))
 		return
 	}
-	item, err := h.service.Update(c.Request.Context(), body.AccessToken, values)
+	current, err := h.service.Account(c.Request.Context(), body.AccessToken)
 	if errors.Is(err, repository.ErrNotFound) {
 		writeError(c, http.StatusNotFound, errors.New("账号不存在"))
 		return
@@ -100,12 +168,26 @@ func (h *AccountHandler) update(c *gin.Context) {
 		writeResult(c, nil, err)
 		return
 	}
+	if choice != nil {
+		if err := h.pool.Assign(c.Request.Context(), *current.Email, *choice); err != nil {
+			writeError(c, http.StatusBadRequest, err)
+			return
+		}
+	}
+	item := current
+	if len(values) > 0 {
+		item, err = h.service.Update(c.Request.Context(), body.AccessToken, values)
+		if err != nil {
+			writeResult(c, nil, err)
+			return
+		}
+	}
 	items, _, _, err := h.service.List(c.Request.Context(), 1, 1000000, "", "", "")
 	responses := make([]AccountResponse, 0, len(items))
 	for _, account := range items {
-		responses = append(responses, toAccountResponse(account))
+		responses = append(responses, h.response(c, account))
 	}
-	writeResult(c, gin.H{"item": toAccountResponse(item), "items": responses}, err)
+	writeResult(c, gin.H{"item": h.response(c, item), "items": responses}, err)
 }
 
 func (h *AccountHandler) refreshQuota(c *gin.Context) {
@@ -131,7 +213,7 @@ func accountFromRequest(r AccountRequest) repository.Account {
 }
 
 func toAccountResponse(item repository.Account) AccountResponse {
-	return AccountResponse{AccountRequest: AccountRequest{AccessToken: item.AccessToken, RefreshToken: item.RefreshToken, IDToken: item.IDToken, Email: item.Email, UserID: item.UserID, AccountID: item.AccountID, Type: item.Type, IsCodex: item.IsCodex, Status: item.Status, Quota: item.Quota, Proxy: item.Proxy, Remaining: item.Remaining, ResetAfter: item.ResetAfter, Success: item.Success, Fail: item.Fail, LastUsedAt: item.LastUsedAt, LastRefreshAt: item.LastRefreshAt, LastError: item.LastError, CreatedAt: item.CreatedAt}, ImageInflight: item.ImageInflight}
+	return AccountResponse{AccountRequest: AccountRequest{AccessToken: item.AccessToken, RefreshToken: item.RefreshToken, IDToken: item.IDToken, Email: item.Email, UserID: item.UserID, AccountID: item.AccountID, Type: item.Type, IsCodex: item.IsCodex, Status: item.Status, Quota: item.Quota, Proxy: item.Proxy, Remaining: item.Remaining, ResetAfter: item.ResetAfter, Success: item.Success, Fail: item.Fail, LastUsedAt: item.LastUsedAt, LastRefreshAt: item.LastRefreshAt, LastError: item.LastError, CreatedAt: item.CreatedAt}, ImageInflight: item.ImageInflight, UploadRemaining: item.UploadRemaining, UploadResetAt: item.UploadResetAt, UploadBlockedUntil: item.UploadBlockedUntil, UploadLastError: item.UploadLastError}
 }
 
 func intQuery(value string, fallback int) int {
@@ -171,7 +253,12 @@ type AccountRequest struct {
 // AccountResponse is the account representation returned by the API.
 type AccountResponse struct {
 	AccountRequest
-	ImageInflight int `json:"image_inflight"`
+	ImageInflight      int            `json:"image_inflight"`
+	UploadRemaining    *int           `json:"upload_remaining"`
+	UploadResetAt      *string        `json:"upload_reset_at"`
+	UploadBlockedUntil *string        `json:"upload_blocked_until"`
+	UploadLastError    *string        `json:"upload_last_error"`
+	ProxyAssignment    map[string]any `json:"proxy_assignment,omitempty"`
 }
 
 // DeleteAccountsRequest contains the access tokens of accounts to remove.
@@ -190,4 +277,6 @@ type UpdateAccountRequest struct {
 	Status      *string `json:"status"`
 	Quota       *int    `json:"quota"`
 	Proxy       *string `json:"proxy"`
+	// ProxyPoolChoice 是代理池选择：auto / global / legacy / 节点 ID
+	ProxyPoolChoice *string `json:"proxy_pool_choice"`
 }

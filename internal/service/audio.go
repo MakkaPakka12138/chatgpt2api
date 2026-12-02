@@ -93,7 +93,7 @@ func (s *AudioService) Speech(ctx context.Context, request SpeechRequest, callLo
 		callLog.Update(map[string]any{"account_email": *account.Email})
 	}
 	callLog.Add("已选择上游账号", map[string]any{"account_email": account.Email})
-	client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID)
+	client := chatgpt.NewOpenAIBackendAPI(token, s.proxy.AccountProxy(account), s.proxy, s.config).WithAccountID(account.AccountID)
 	started := time.Now()
 	data, contentType, err := client.Speak(ctx, request.Input, voice, request.Format)
 	if err != nil {
@@ -118,6 +118,6 @@ func (s *AudioService) Transcribe(ctx context.Context, data []byte, filename str
 		callLog.Update(map[string]any{"account_email": *account.Email})
 	}
 	callLog.Add("已选择上游账号", map[string]any{"account_email": account.Email})
-	client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID)
+	client := chatgpt.NewOpenAIBackendAPI(token, s.proxy.AccountProxy(account), s.proxy, s.config).WithAccountID(account.AccountID)
 	return client.Transcribe(ctx, data, filename, contentType)
 }

@@ -1,0 +1,106 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/basketikun/chatgpt2api/internal/repository"
+	chatgpt "github.com/basketikun/chatgpt2api/internal/upstream"
+)
+
+const referenceCleanupMaxAttempts = 3
+
+// ReferenceCleanup 持久化待删除的参考图会话：只有会话涉及的文件已不在上传缓存、
+// 也没有生成请求持有时才删除。网络失败最多尝试 3 次，重启后重新开始处理。
+type ReferenceCleanup struct {
+	repo     *repository.Repository
+	accounts *AccountService
+	proxy    *ProxyService
+	sweep    sync.Mutex
+	now      func() time.Time
+	delete   func(ctx context.Context, email string, conversationID string) error
+}
+
+func NewReferenceCleanup(repo *repository.Repository, accounts *AccountService, proxy *ProxyService) *ReferenceCleanup {
+	cleanup := &ReferenceCleanup{repo: repo, accounts: accounts, proxy: proxy, now: time.Now}
+	cleanup.delete = cleanup.deleteConversation
+	return cleanup
+}
+
+func (c *ReferenceCleanup) Defer(ctx context.Context, email string, conversationID string, fileIDs []string) {
+	unique := []string{}
+	seen := map[string]bool{}
+	for _, id := range fileIDs {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			unique = append(unique, id)
+		}
+	}
+	if err := c.repo.SaveReferenceCleanupJob(ctx, repository.ReferenceCleanupJob{Email: email, ConversationID: conversationID, FileIDs: unique}); err != nil {
+		log.Printf(`{"event":"reference_conversation_cleanup_schedule_failed","conversation_id":%q}`, conversationID)
+	}
+}
+
+func (c *ReferenceCleanup) deleteConversation(ctx context.Context, email string, conversationID string) error {
+	account, err := c.repo.AccountByEmail(ctx, email)
+	if errors.Is(err, repository.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	err = chatgpt.NewOpenAIBackendAPI(account.AccessToken, c.proxy.AccountProxy(account), c.proxy, c.proxy.config).WithAccountID(account.AccountID).DeleteConversation(ctx, conversationID)
+	var httpErr *chatgpt.UpstreamHTTPError
+	if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	return err
+}
+
+// Sweep 处理所有到期且文件不再受保护的任务；同一时间只允许一个清理过程。
+func (c *ReferenceCleanup) Sweep(ctx context.Context) {
+	if !c.sweep.TryLock() {
+		return
+	}
+	defer c.sweep.Unlock()
+	jobs, err := c.repo.ReferenceCleanupJobs(ctx)
+	if err != nil {
+		return
+	}
+	now := float64(c.now().Unix())
+	for _, job := range jobs {
+		if job.Attempts >= referenceCleanupMaxAttempts || job.NextAttempt > now {
+			continue
+		}
+		if c.accounts.References().Protected(job.Email, job.FileIDs) {
+			continue
+		}
+		if err := c.delete(ctx, job.Email, job.ConversationID); err != nil {
+			job.Attempts++
+			job.NextAttempt = now + float64(30*job.Attempts)
+			c.repo.SaveReferenceCleanupJob(ctx, job)
+			log.Printf(`{"event":"reference_conversation_cleanup_failed","conversation_id":%q,"attempts":%d}`, job.ConversationID, job.Attempts)
+			continue
+		}
+		c.repo.DeleteReferenceCleanupJob(ctx, job.ID)
+	}
+}
+
+// Run 启动时重置计数（上传缓存已随重启清空），之后每 5 秒检查一次。
+func (c *ReferenceCleanup) Run(ctx context.Context) {
+	c.repo.ResetReferenceCleanupJobs(ctx)
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		c.Sweep(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}

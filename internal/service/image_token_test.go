@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -21,8 +22,10 @@ func TestImageTokenFailsFastWithoutAccounts(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	started := time.Now()
-	if _, err := accounts.ImageToken(ctx, []string{"web"}, nil); err == nil {
-		t.Fatal("expected error without accounts")
+	_, err = accounts.ImageToken(ctx, ImageSelection{Routes: []string{"web"}})
+	var selectionErr *AccountSelectionError
+	if !errors.As(err, &selectionErr) || selectionErr.Code != "insufficient_quota" || selectionErr.Status != 429 {
+		t.Fatalf("expected insufficient_quota selection error, got %v", err)
 	}
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Fatalf("ImageToken waited %s without accounts", elapsed)

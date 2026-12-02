@@ -66,7 +66,12 @@ func (u *OpenAIBackendAPI) convertMessage(ctx context.Context, message map[strin
 				if name == "" {
 					name = "image.png"
 				}
-				uploaded, err := u.Upload(ctx, data, width, height, mimeType, name)
+				var uploaded map[string]any
+				if u.uploader != nil {
+					uploaded, err = u.uploader(ctx, data, width, height, mimeType, name)
+				} else {
+					uploaded, err = u.Upload(ctx, data, width, height, mimeType, name)
+				}
 				if err != nil {
 					return nil, err
 				}

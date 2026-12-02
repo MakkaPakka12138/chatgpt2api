@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
+	"github.com/basketikun/chatgpt2api/internal/repository"
 	fhttp "github.com/bogdanfinn/fhttp"
 	tls_client "github.com/bogdanfinn/tls-client"
 	"github.com/bogdanfinn/tls-client/profiles"
@@ -33,6 +35,109 @@ type ProxyService struct {
 	clientMu  sync.Mutex
 	clients   map[string]*http.Client
 	tlsClient map[string]tls_client.HttpClient
+	pool      *ProxyPoolService
+	failover  failoverState
+}
+
+// failoverState 记录统一代理的备用切换：主代理出现网络层失败后，冷却期内的新请求
+// 改走备用代理；备用代理也失败时立即回到主代理。
+type failoverState struct {
+	mu          sync.Mutex
+	until       time.Time
+	activatedAt time.Time
+	count       int
+	reason      string
+	lastError   string
+}
+
+// SetPool 接入代理池；为空时保持原有路由。
+func (s *ProxyService) SetPool(pool *ProxyPoolService) { s.pool = pool }
+
+// AccountProxy 返回账号本次会话的代理：代理池节点、统一代理（空字符串）或原有专属代理。
+func (s *ProxyService) AccountProxy(account repository.Account) string {
+	if route := s.pool.Route(context.Background(), account); route != nil {
+		return route.URL
+	}
+	return account.Proxy
+}
+
+// AccountRoute 返回诊断用的代理来源与不含凭据的地址。
+func (s *ProxyService) AccountRoute(account repository.Account) (string, string, string) {
+	route := s.pool.Route(context.Background(), account)
+	accountProxy := account.Proxy
+	nodeID := ""
+	if route != nil {
+		accountProxy, nodeID = route.URL, route.NodeID
+	}
+	proxyURL, source := s.proxy(accountProxy, false, true)
+	if route != nil && route.NodeID != "" {
+		source = "pool"
+	}
+	if proxyURL == "" {
+		return "direct", source, nodeID
+	}
+	return maskedProxyURL(proxyURL), source, nodeID
+}
+
+// ReportTransport 接收网络层失败：池内节点安排提前检测，统一代理触发备用切换。
+func (s *ProxyService) ReportTransport(accountProxy string, resource bool, err error) {
+	proxyURL, source := s.proxy(accountProxy, resource, true)
+	if accountProxy != "" {
+		s.pool.Suspect(normalizeProxyURL(accountProxy))
+		return
+	}
+	if source == "backup" {
+		s.failover.mu.Lock()
+		active := s.failover.until.After(time.Now())
+		s.failover.until, s.failover.reason, s.failover.lastError, s.failover.activatedAt = time.Time{}, "backup_failed", redactProxyCredentials(err.Error()), time.Now()
+		s.failover.mu.Unlock()
+		if active {
+			log.Printf(`{"event":"upstream_proxy_failover_exit","reason":"backup_failed"}`)
+		}
+		return
+	}
+	resilience := s.config.Resilience.Normalized()
+	if !resilience.Enabled || resilience.BackupProxyURL == "" || proxyURL == "" || source != "global" && source != "runtime" {
+		return
+	}
+	reason := redactProxyCredentials(err.Error())
+	if len(reason) > 200 {
+		reason = reason[:200]
+	}
+	s.failover.mu.Lock()
+	s.failover.until = time.Now().Add(time.Duration(resilience.FailoverCooldownSecs) * time.Second)
+	s.failover.activatedAt, s.failover.reason, s.failover.lastError = time.Now(), reason, reason
+	s.failover.count++
+	s.failover.mu.Unlock()
+	log.Printf(`{"event":"upstream_proxy_failover","cooldown_secs":%d}`, resilience.FailoverCooldownSecs)
+}
+
+func (s *ProxyService) failoverActive() bool {
+	resilience := s.config.Resilience.Normalized()
+	if !resilience.Enabled || resilience.BackupProxyURL == "" {
+		return false
+	}
+	s.failover.mu.Lock()
+	defer s.failover.mu.Unlock()
+	return s.failover.until.After(time.Now())
+}
+
+// FailoverStatus 供管理页显示当前是否在备用代理、剩余冷却和最近错误（已去除凭据）。
+func (s *ProxyService) FailoverStatus() map[string]any {
+	resilience := s.config.Resilience.Normalized()
+	enabled := resilience.Enabled && resilience.BackupProxyURL != ""
+	s.failover.mu.Lock()
+	defer s.failover.mu.Unlock()
+	remaining := time.Until(s.failover.until).Seconds()
+	active := enabled && remaining > 0
+	result := map[string]any{"enabled": enabled, "backup_configured": resilience.BackupProxyURL != "", "active": active, "activations": s.failover.count, "remaining_seconds": 0.0, "reason": "", "last_error": s.failover.lastError, "cooldown_secs": resilience.FailoverCooldownSecs, "last_activated_at": nil}
+	if active {
+		result["remaining_seconds"], result["reason"] = float64(int(remaining*10))/10, s.failover.reason
+	}
+	if !s.failover.activatedAt.IsZero() {
+		result["last_activated_at"] = s.failover.activatedAt.UTC().Format(time.RFC3339)
+	}
+	return result
 }
 
 func NewProxyService(config *config.Config) *ProxyService {
@@ -179,7 +284,7 @@ func (s *ProxyService) Status() map[string]any {
 	s.mu.RUnlock()
 	runtime := s.config.ProxyRuntime
 	proxyURL, proxySource := s.proxy("", false, true)
-	return map[string]any{"enabled": runtime.Enabled, "egress_mode": runtime.EgressMode, "proxy_source": proxySource, "has_proxy": proxyURL != "", "clearance_enabled": runtime.Enabled && runtime.Clearance.Mode != "none", "clearance_mode": runtime.Clearance.Mode, "has_clearance_bundle": len(hosts) > 0, "cached_clearance_hosts": hosts}
+	return map[string]any{"enabled": runtime.Enabled, "egress_mode": runtime.EgressMode, "proxy_source": proxySource, "has_proxy": proxyURL != "", "clearance_enabled": runtime.Enabled && runtime.Clearance.Mode != "none", "clearance_mode": runtime.Clearance.Mode, "has_clearance_bundle": len(hosts) > 0, "cached_clearance_hosts": hosts, "failover": s.FailoverStatus()}
 }
 
 func (s *ProxyService) Test(ctx context.Context, proxyURL string) map[string]any {
@@ -209,18 +314,25 @@ func (s *ProxyService) proxy(accountProxy string, resource bool, upstream bool) 
 	if accountProxy != "" {
 		return normalizeProxyURL(accountProxy), "account"
 	}
+	proxyURL, source := "", "direct"
 	if upstream && s.config.ProxyRuntime.Enabled && s.config.ProxyRuntime.EgressMode == "single_proxy" {
 		if resource && s.config.ProxyRuntime.ResourceProxyURL != "" {
 			return normalizeProxyURL(s.config.ProxyRuntime.ResourceProxyURL), "runtime_resource"
 		}
 		if s.config.ProxyRuntime.ProxyURL != "" {
-			return normalizeProxyURL(s.config.ProxyRuntime.ProxyURL), "runtime"
+			proxyURL, source = normalizeProxyURL(s.config.ProxyRuntime.ProxyURL), "runtime"
 		}
 	}
-	if s.config.Proxy != "" {
-		return normalizeProxyURL(s.config.Proxy), "global"
+	if source == "direct" && s.config.Proxy != "" {
+		proxyURL, source = normalizeProxyURL(s.config.Proxy), "global"
 	}
-	return "", "direct"
+	// 只有统一代理参与备用切换；账号专属代理和代理池节点保持原路由。
+	if proxyURL != "" && s.failoverActive() {
+		if backup := normalizeProxyURL(s.config.Resilience.Normalized().BackupProxyURL); backup != proxyURL {
+			return backup, "backup"
+		}
+	}
+	return proxyURL, source
 }
 
 var proxyCredentials = regexp.MustCompile(`(?i)((?:https?|socks5h?|socks)://)[^\s/@:]+:[^\s/@]+@`)

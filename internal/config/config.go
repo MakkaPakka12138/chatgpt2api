@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,6 +26,8 @@ type Config struct {
 	Image          ImageSettings   `yaml:"image" json:"image"`
 	ProxyRuntime   ProxyRuntime    `yaml:"proxy_runtime" json:"proxy_runtime"`
 	Cache          CacheSettings   `yaml:"chat_completion_cache" json:"chat_completion_cache"`
+	Resilience     Resilience      `yaml:"upstream_resilience" json:"upstream_resilience"`
+	ProxyPool      ProxyPool       `yaml:"proxy_pool" json:"proxy_pool"`
 	MaxUploadMB    int64           `yaml:"max_upload_mb" json:"max_upload_mb"`
 	Port           string          `yaml:"-" json:"-"`
 	Bind           string          `yaml:"-" json:"-"`
@@ -38,9 +41,99 @@ type Config struct {
 const defaultImageModelName = "gpt-image-2.6"
 
 type AccountSettings struct {
-	RefreshIntervalMinute int  `yaml:"refresh_interval_minute" json:"refresh_interval_minute"`
-	AutoRemoveInvalid     bool `yaml:"auto_remove_invalid" json:"auto_remove_invalid"`
-	RemoveConversation    bool `yaml:"remove_conversation_after_result" json:"remove_conversation_after_result"`
+	RefreshIntervalMinute int    `yaml:"refresh_interval_minute" json:"refresh_interval_minute"`
+	AutoRemoveInvalid     bool   `yaml:"auto_remove_invalid" json:"auto_remove_invalid"`
+	RemoveConversation    bool   `yaml:"remove_conversation_after_result" json:"remove_conversation_after_result"`
+	SchedulingMode        string `yaml:"scheduling_mode" json:"scheduling_mode"`
+}
+
+// 账号调度模式：轮询（默认）或按存储顺序优先使用前面的账号。
+const (
+	SchedulingRoundRobin = "round_robin"
+	SchedulingSequential = "sequential"
+)
+
+// Scheduling 返回归一化后的调度模式，旧配置缺失时按轮询处理。
+func (s AccountSettings) Scheduling() string {
+	if s.SchedulingMode == SchedulingSequential {
+		return SchedulingSequential
+	}
+	return SchedulingRoundRobin
+}
+
+// Resilience 控制上游网络层失败的指数退避重试和统一代理的备用切换。
+type Resilience struct {
+	Enabled              bool    `yaml:"enabled" json:"enabled"`
+	RetryAttempts        int     `yaml:"retry_attempts" json:"retry_attempts"`
+	RetryBaseDelaySecs   float64 `yaml:"retry_base_delay_secs" json:"retry_base_delay_secs"`
+	RetryMaxDelaySecs    float64 `yaml:"retry_max_delay_secs" json:"retry_max_delay_secs"`
+	BackupProxyURL       string  `yaml:"backup_proxy_url" json:"backup_proxy_url"`
+	FailoverCooldownSecs int     `yaml:"failover_cooldown_secs" json:"failover_cooldown_secs"`
+}
+
+// ProxyPool 是可选代理池的开关与健康检测间隔；节点和账号绑定保存在数据库。
+type ProxyPool struct {
+	Enabled              bool `yaml:"enabled" json:"enabled"`
+	CheckIntervalSeconds int  `yaml:"check_interval_seconds" json:"check_interval_seconds"`
+}
+
+func defaultResilience() Resilience {
+	return Resilience{RetryAttempts: 2, RetryBaseDelaySecs: 1, RetryMaxDelaySecs: 8, FailoverCooldownSecs: 60}
+}
+
+// Normalized 把越界或缺失的值收敛到允许范围。
+func (r Resilience) Normalized() Resilience {
+	defaults := defaultResilience()
+	if r.RetryAttempts < 0 {
+		r.RetryAttempts = defaults.RetryAttempts
+	}
+	r.RetryAttempts = min(5, r.RetryAttempts)
+	if r.RetryBaseDelaySecs <= 0 {
+		r.RetryBaseDelaySecs = defaults.RetryBaseDelaySecs
+	}
+	r.RetryBaseDelaySecs = min(10, max(0.5, r.RetryBaseDelaySecs))
+	if r.RetryMaxDelaySecs <= 0 {
+		r.RetryMaxDelaySecs = defaults.RetryMaxDelaySecs
+	}
+	r.RetryMaxDelaySecs = max(r.RetryBaseDelaySecs, min(60, max(1, r.RetryMaxDelaySecs)))
+	if r.FailoverCooldownSecs <= 0 {
+		r.FailoverCooldownSecs = defaults.FailoverCooldownSecs
+	}
+	r.FailoverCooldownSecs = min(600, max(10, r.FailoverCooldownSecs))
+	r.BackupProxyURL = strings.TrimSpace(r.BackupProxyURL)
+	return r
+}
+
+// Normalized 返回检测间隔在 60–3600 秒之间的代理池设置。
+func (p ProxyPool) Normalized() ProxyPool {
+	if p.CheckIntervalSeconds <= 0 {
+		p.CheckIntervalSeconds = 300
+	}
+	p.CheckIntervalSeconds = min(3600, max(60, p.CheckIntervalSeconds))
+	return p
+}
+
+func validateBackupProxy(value string) error {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil
+	}
+	if !strings.Contains(value, "://") {
+		value = "http://" + value
+	}
+	parsed, err := url.Parse(value)
+	if err != nil {
+		return errors.New("备用代理地址格式无效")
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return errors.New("备用代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头，并包含主机名")
+	}
+	if parsed.Hostname() == "" {
+		return errors.New("备用代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头，并包含主机名")
+	}
+	return nil
 }
 
 type ImageSettings struct {
@@ -111,6 +204,9 @@ func Load(path string) (*Config, error) {
 	if cfg.ImageModelName == "" {
 		cfg.ImageModelName = defaultImageModelName
 	}
+	if _, ok := cfg.raw["upstream_resilience"]; !ok {
+		cfg.Resilience = defaultResilience()
+	}
 	cfg.DatabaseURL = os.Getenv("DATABASE_URL")
 	if cfg.DatabaseURL == "" {
 		cfg.DatabaseURL = "sqlite:///" + filepath.Join("data", "chatgpt2api.db")
@@ -171,7 +267,16 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 		account = map[string]any{}
 	}
 	imageFields := map[string]string{"image_retention_days": "retention_days", "image_poll_timeout_secs": "poll_timeout_secs", "image_poll_interval_secs": "poll_interval_secs", "image_poll_initial_wait_secs": "poll_initial_wait_secs", "image_account_concurrency": "account_concurrency", "image_account_retries": "account_retries", "image_codex_model": "codex_model", "image_codex_image_model": "codex_image_model", "image_min_free_mb": "min_free_mb"}
-	accountFields := map[string]string{"refresh_account_interval_minute": "refresh_interval_minute", "auto_remove_invalid_accounts": "auto_remove_invalid", "remove_conversation_after_result": "remove_conversation_after_result"}
+	if value, ok := values["account_scheduling_mode"]; ok && value != SchedulingRoundRobin && value != SchedulingSequential {
+		return nil, errors.New("账号调度模式必须为轮询或顺序使用")
+	}
+	if value, ok := values["upstream_resilience"].(map[string]any); ok {
+		backup, _ := value["backup_proxy_url"].(string)
+		if err := validateBackupProxy(backup); err != nil {
+			return nil, err
+		}
+	}
+	accountFields := map[string]string{"refresh_account_interval_minute": "refresh_interval_minute", "auto_remove_invalid_accounts": "auto_remove_invalid", "remove_conversation_after_result": "remove_conversation_after_result", "account_scheduling_mode": "scheduling_mode"}
 	for field, key := range imageFields {
 		if value, ok := values[field]; ok {
 			image[key] = value
@@ -216,6 +321,10 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 		return nil, err
 	}
 	c.Proxy, c.BaseURL, c.SystemPrompt, c.DefaultModel, c.ThinkingEffort, c.Account, c.Image, c.ProxyRuntime, c.Cache = current.Proxy, current.BaseURL, current.SystemPrompt, current.DefaultModel, current.ThinkingEffort, current.Account, current.Image, current.ProxyRuntime, current.Cache
+	c.Resilience, c.ProxyPool = defaultResilience(), current.ProxyPool
+	if _, ok := c.raw["upstream_resilience"]; ok {
+		c.Resilience = current.Resilience
+	}
 	c.ImageModelName = current.ImageModelName
 	if current.MaxUploadMB > 0 {
 		c.MaxUploadMB = current.MaxUploadMB
@@ -243,6 +352,9 @@ func (c *Config) publicLocked() map[string]any {
 	result["refresh_account_interval_minute"] = c.Account.RefreshIntervalMinute
 	result["auto_remove_invalid_accounts"] = c.Account.AutoRemoveInvalid
 	result["remove_conversation_after_result"] = c.Account.RemoveConversation
+	result["account_scheduling_mode"] = c.Account.Scheduling()
+	result["upstream_resilience"] = c.Resilience.Normalized()
+	result["proxy_pool"] = c.ProxyPool.Normalized()
 	storage := map[string]any{}
 	data, _ := yaml.Marshal(c.Image.Storage)
 	yaml.Unmarshal(data, &storage)
