@@ -1787,7 +1787,8 @@
                       <div class="metric-tile"><div class="metric-label" x-text="label"></div><div class="metric-value" x-text="value ?? '—'"></div></div>
                     </template>
                   </div>
-                  <p class="text-muted" x-text="`当前预计还需 ${supply.needed_accounts ?? 0} 个账号，目标注册并发 ${supply.target_concurrency ?? 0}；按需补号需要 ${supply.demand_enabled ? (supply.demand_required ?? 0) : '已关闭'}，巡查补号需要 ${supply.patrol_enabled ? (supply.patrol_required ?? 0) : '已关闭'}。`"></p>
+                  <p class="text-muted" x-text="`当前预计还需 ${supply.needed_accounts ?? 0} 个账号，目标注册并发 ${supply.target_concurrency ?? 0}；按需补号需要 ${supply.demand_enabled ? (supply.demand_required ?? 0) : '已关闭'}，巡查补号需要 ${supply.patrol_enabled ? (supply.patrol_required ?? 0) : '已关闭'}，图片总额度储备需要 ${supply.demand_enabled || supply.patrol_enabled ? (supply.image_quota_required ?? 0) : '已关闭'}。`"></p>
+                  <p class="text-muted" x-text="`对话额度：可用账号 ${supply.ready_text_accounts ?? 0} 个、额度未知 ${supply.unknown_text_accounts ?? 0} 个，剩余 ${supply.remaining_text_quota ?? 0} 次；对话补号需要 ${supply.text_enabled ? (supply.text_required ?? 0) : '已关闭'}（账号数缺 ${supply.text_account_required ?? 0}，总额度缺 ${supply.text_quota_required ?? 0}）。`"></p>
                   <div role="alert" class="alert alert-soft alert-warning" x-show="supply.backoff_until && supply.backoff_until > Date.now() / 1000" x-cloak>
                     <ui-icon name="triangle-alert"></ui-icon><span x-text="`连续注册失败，暂停至 ${$time((supply.backoff_until ?? 0) * 1000)}`"></span>
                   </div>
@@ -1801,6 +1802,10 @@
                     <div class="setting-row">
                       <div class="setting-text"><div class="setting-name">巡查补号</div><p class="setting-desc">可用账号低于最低可用账号数时补齐，与按需补号互不影响。</p></div>
                       <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in onOff"><button type="button" class="tab" :class="{ 'tab-active': registration.patrol_enabled === value }" @click="registration.patrol_enabled = value" x-text="label"></button></template></div>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-text"><div class="setting-name">对话补号</div><p class="setting-desc">可用对话账号数或剩余对话总额度低于目标时补号；额度未知的账号先等刷新确认。</p></div>
+                      <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in onOff"><button type="button" class="tab" :class="{ 'tab-active': registration.text_enabled === value }" @click="registration.text_enabled = value" x-text="label"></button></template></div>
                     </div>
                     <div class="setting-row">
                       <div class="setting-text"><div class="setting-name">注册服务地址</div><p class="setting-desc">注册服务（C）的根地址，不要在地址里写凭据。</p></div>

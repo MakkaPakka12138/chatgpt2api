@@ -591,7 +591,8 @@ func (s *ImageAPITaskService) dispatch(ctx context.Context) {
 			reserved += recordInt(s.tasks[activeKey], "n", 1)
 		}
 		if capacity.RemainingTotal-reserved < count || capacity.FreeSlots <= 0 {
-			if !settings.Enabled && len(s.active) == 0 && capacity.RemainingTotal < count {
+			// 只有图片补号（按需或巡查）能补生图额度；仅开对话补号时不等待
+			if !(settings.DemandEnabled || settings.PatrolEnabled) && len(s.active) == 0 && capacity.RemainingTotal < count {
 				s.updateLocked(key, map[string]any{"status": taskError, "phase": "error", "error_code": "capacity_unavailable", "forecast_images": 0, "error": "没有可用生图账号，自动补号未启用"})
 			} else if recordString(record, "phase") != "waiting_account" {
 				s.updateLocked(key, map[string]any{"phase": "waiting_account", "progress": "等待可用账号"})
@@ -666,7 +667,7 @@ func (s *ImageAPITaskService) run(key string, identity Identity, mode string, in
 		}
 	}
 	// 缺号且开启自动补号时回到队列等待新账号，而不是直接失败
-	if values["error_code"] == "insufficient_quota" && s.config.Registration.Normalized().Enabled && !cancelled {
+	if supply := s.config.Registration.Normalized(); values["error_code"] == "insufficient_quota" && (supply.DemandEnabled || supply.PatrolEnabled) && !cancelled {
 		maps.Copy(values, map[string]any{"status": taskQueued, "phase": "waiting_account", "error": ""})
 	} else {
 		maps.Copy(values, map[string]any{"status": taskError, "phase": "error", "error": err.Error(), "forecast_images": 0})

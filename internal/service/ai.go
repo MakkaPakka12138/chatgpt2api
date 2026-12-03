@@ -38,10 +38,14 @@ type AIService struct {
 	cacheMu  sync.Mutex
 	cache    map[string]cachedProtocol
 	cleanup  *ReferenceCleanup
+	supply   *AccountSupplyService
 }
 
 // SetCleanup 接入参考图会话的延迟清理队列。
 func (s *AIService) SetCleanup(cleanup *ReferenceCleanup) { s.cleanup = cleanup }
+
+// SetSupply 接入账号储备，等待对话账号时唤醒补号。
+func (s *AIService) SetSupply(supply *AccountSupplyService) { s.supply = supply }
 
 type cachedProtocol struct {
 	Value     json.RawMessage
@@ -122,7 +126,7 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 		token := nextToken
 		nextToken = ""
 		if token == "" {
-			selected, tokenErr := s.accounts.TextTokenForModel(ctx, attempted, accountTypes, backendModel)
+			selected, tokenErr := s.textTokenWithWait(ctx, attempted, accountTypes, backendModel, callLog)
 			if tokenErr != nil {
 				err = tokenErr
 				break
@@ -213,6 +217,15 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 		}
 		attempt.Set(map[string]any{"retry_action": action})
 		attempt.Finish(trace.RequestID)
+		// 对话额度用尽（上游 429）且还没输出：暂停该账号的对话调度，换号或等待补号后继续
+		var httpErr *chatgpt.UpstreamHTTPError
+		if !emitted && !accepted && errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusTooManyRequests {
+			attempt.Set(map[string]any{"retry_action": "wait_or_switch_text_account"})
+			attempt.Finish(trace.RequestID)
+			s.accounts.MarkTextLimited(ctx, token, err.Error(), time.Duration(httpErr.RetryAfter)*time.Second)
+			callLog.Add("对话额度不足，更换账号", map[string]any{"account_email": email})
+			continue
+		}
 		s.accounts.RecordTextError(ctx, token, err)
 		callLog.Add("上游调用失败", map[string]any{"error": redactDiagnostic(err.Error(), 600, token), "response_started": emitted})
 		if emitted || accepted || !invalidTokenError(err) {
@@ -643,6 +656,38 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 	}
 	callLog.Save("调用完成", "success", map[string]any{"urls": urls})
 	return results, nil
+}
+
+// textTokenWithWait 选择对话账号；开启对话补号时没有可用账号会唤醒补号并等待，
+// 最长为账号储备里的“任务等待资源上限”。
+func (s *AIService) textTokenWithWait(ctx context.Context, attempted map[string]bool, accountTypes map[string]bool, model string, callLog *CallLog) (string, error) {
+	settings := s.config.Registration.Normalized()
+	deadline := time.Now().Add(time.Duration(settings.AccountWaitSeconds) * time.Second)
+	waiting := false
+	for {
+		token, err := s.accounts.TextTokenForModel(ctx, attempted, accountTypes, model)
+		if err != ErrNoTextAccount || !settings.TextEnabled {
+			if waiting && err == nil {
+				callLog.Add("已等到可用对话账号", nil)
+			}
+			return token, err
+		}
+		if !time.Now().Before(deadline) {
+			return "", &ImageError{Err: errors.New("等待可用对话账号超时，请检查对话额度和自动补号服务。"), Status: 429, Type: "rate_limit_error", Code: "insufficient_quota"}
+		}
+		if !waiting {
+			waiting = true
+			callLog.Add("等待可用对话账号", map[string]any{"wait_seconds": settings.AccountWaitSeconds})
+		}
+		if s.supply != nil {
+			s.supply.Wake()
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(3 * time.Second):
+		}
+	}
 }
 
 // IsImageModel 接受配置的生图模型名及其别名（如 gpt-image-2.5-sunburst），它们走同一条生图链路。

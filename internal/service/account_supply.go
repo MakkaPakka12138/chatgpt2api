@@ -226,16 +226,26 @@ func (s *AccountSupplyService) reconcile(ctx context.Context, settings config.Re
 			}
 		}
 		account, err := s.accounts.AccountByRegistration(ctx, order.RequestID)
-		if err == nil && account.QuarantinedAt == nil && account.Status == repository.StatusNormal && account.Quota > 0 {
+		imageReady := err == nil && account.QuarantinedAt == nil && account.Status == repository.StatusNormal && account.Quota > 0
+		textReady := err == nil && TextQuotaState(account, s.now()) == TextQuotaReady
+		requireImage := order.RequireImage || !order.RequireText
+		if err == nil && (!requireImage || imageReady) && (!order.RequireText || textReady) {
 			s.finish(order, "")
 			return nil
 		}
-		if err == nil && account.Status != repository.StatusNormal {
+		if err == nil && (account.Status != repository.StatusNormal || order.RequireText && !textReady) {
 			s.accounts.Refresh(ctx, []string{account.AccessToken})
 		}
 		order.Status = orderValidating
 		if s.now().Sub(time.Unix(int64(order.CreatedAt), 0)) >= time.Duration(settings.AccountWaitSeconds)*time.Second {
-			s.finish(order, "新账号未通过生图额度验证")
+			kind := "生图"
+			if order.RequireText {
+				kind = "对话"
+				if requireImage {
+					kind = "图片及对话"
+				}
+			}
+			s.finish(order, "新账号未通过"+kind+"额度验证")
 		}
 	}
 	return nil
@@ -270,16 +280,39 @@ func (s *AccountSupplyService) tick(ctx context.Context) error {
 			pending++
 		}
 	}
+	textPool, err := s.accounts.TextCapacitySnapshot(ctx)
+	if err != nil {
+		return err
+	}
 	capacity := float64(settings.AccountCapacity)
 	// 巡查补号：补足最低可用账号数及储备额度；按需补号：只看待生成图片缺多少额度
 	patrolRequired := max(max(0, settings.MinReadyAccounts-pool.ReadyAccounts), int(math.Ceil(float64(max(0, settings.MinReadyAccounts*settings.MinReadyQuota-pool.RemainingTotal))/capacity)))
 	demandRequired := int(math.Ceil(float64(max(0, demand.PendingImages-pool.RemainingTotal)) / capacity))
-	required := 0
+	// 图片总额度储备跟随任一图片补号开关，空闲时也保持一定余量
+	imageQuotaRequired := 0
+	if settings.MinImageQuota > 0 {
+		imageQuotaRequired = int(math.Ceil(float64(max(0, settings.MinImageQuota+1-pool.RemainingTotal)) / capacity))
+	}
+	imageRequired := 0
 	if settings.PatrolEnabled {
-		required = patrolRequired
+		imageRequired = patrolRequired
 	}
 	if settings.DemandEnabled {
-		required = max(required, demandRequired)
+		imageRequired = max(imageRequired, demandRequired)
+	}
+	if settings.PatrolEnabled || settings.DemandEnabled {
+		imageRequired = max(imageRequired, imageQuotaRequired)
+	}
+	// 对话补号：可用对话账号数与剩余对话总额度；额度未知的账号先等刷新确认，避免上游不报告额度时持续注册
+	textAccountRequired := max(0, settings.MinTextAccounts-textPool.ReadyAccounts-textPool.UnknownAccounts)
+	textQuotaRequired := 0
+	if settings.MinTextQuota > 0 && (textPool.KnownAccounts > 0 || textPool.UnknownAccounts == 0) {
+		textQuotaRequired = int(math.Ceil(float64(max(0, settings.MinTextQuota+1-textPool.RemainingTotal)) / float64(settings.TextAccountCapacity)))
+	}
+	textRequired := max(textAccountRequired, textQuotaRequired)
+	required := imageRequired
+	if settings.TextEnabled {
+		required = max(required, textRequired)
 	}
 	deficit := max(0, required-pending)
 	probability := float64(settings.SuccessRatePercent) / 100
@@ -293,11 +326,18 @@ func (s *AccountSupplyService) tick(ctx context.Context) error {
 		s.failures = 0
 	}
 	backingOff := now.Before(s.backoff)
-	s.state = map[string]any{"enabled": settings.Enabled, "minimum": settings.MinReadyAccounts, "patrol_enabled": settings.PatrolEnabled, "demand_enabled": settings.DemandEnabled, "patrol_required": patrolRequired, "demand_required": demandRequired, "ready_accounts": pool.ReadyAccounts, "remaining_images": pool.RemainingTotal, "pending_images": demand.PendingImages, "registration_inflight": pending, "needed_accounts": deficit, "target_concurrency": concurrency, "updated_at": float64(now.Unix())}
+	s.state = map[string]any{"enabled": settings.Enabled, "minimum": settings.MinReadyAccounts, "patrol_enabled": settings.PatrolEnabled, "demand_enabled": settings.DemandEnabled, "patrol_required": patrolRequired, "demand_required": demandRequired,
+		"min_image_quota": settings.MinImageQuota, "image_quota_required": imageQuotaRequired,
+		"text_enabled": settings.TextEnabled, "text_required": textRequired, "text_account_required": textAccountRequired, "text_quota_required": textQuotaRequired,
+		"min_text_accounts": settings.MinTextAccounts, "min_text_quota": settings.MinTextQuota,
+		"ready_text_accounts": textPool.ReadyAccounts, "unknown_text_accounts": textPool.UnknownAccounts, "remaining_text_quota": textPool.RemainingTotal,
+		"ready_accounts": pool.ReadyAccounts, "remaining_images": pool.RemainingTotal, "pending_images": demand.PendingImages, "registration_inflight": pending, "needed_accounts": deficit, "target_concurrency": concurrency, "updated_at": float64(now.Unix())}
 	s.mu.Unlock()
 	if settings.Enabled && settings.BaseURL != "" && settings.APIKey != "" && !backingOff {
-		for range min(deficit, max(0, concurrency-pending)) {
-			order := repository.RegistrationOrder{RequestID: strings.ReplaceAll(uuid.NewString(), "-", ""), BaseURL: settings.BaseURL, Status: orderSubmitting, CreatedAt: float64(now.Unix()), UpdatedAt: float64(now.Unix())}
+		for index := range min(deficit, max(0, concurrency-pending)) {
+			// 每个新订单按缺口归属决定入池验证要求：图片缺口内要求生图额度，对话缺口内要求对话额度
+			order := repository.RegistrationOrder{RequestID: strings.ReplaceAll(uuid.NewString(), "-", ""), BaseURL: settings.BaseURL, Status: orderSubmitting, CreatedAt: float64(now.Unix()), UpdatedAt: float64(now.Unix()),
+				RequireImage: imageRequired > pending+index, RequireText: settings.TextEnabled && textRequired > pending+index}
 			if err := s.repo.SaveRegistrationOrder(ctx, order); err != nil {
 				return err
 			}

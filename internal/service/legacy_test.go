@@ -30,7 +30,7 @@ func TestLegacyConfig(t *testing.T) {
 		t.Fatalf("image = %v, account = %v", image, account)
 	}
 	registration := values["registration"].(map[string]any)
-	if registration["text_enabled"] != nil || registration["min_text_accounts"] != nil || registration["demand_enabled"] != true {
+	if registration["text_enabled"] != true || registration["min_text_accounts"] != float64(2) || registration["demand_enabled"] != true {
 		t.Fatalf("registration = %v", registration)
 	}
 	if strings.Join(report.Skipped, ",") != "backup,log_levels,sensitive_words" {
@@ -44,7 +44,7 @@ func TestLegacyAccounts(t *testing.T) {
 		{"access_token":"`+testToken("ok@example.com")+`","email":"ok@example.com","type":"free","status":"限流","quota":0,"proxy":"",
 		 "created_at":"2026-11-26 16:04:54","last_used_at":"2026-12-02 16:34:00","last_token_refresh_at":"null","restore_at":"2026-12-03T15:53:40.749494+00:00",
 		 "upload_remaining":15,"upload_reset_at":"2026-12-04T03:53:24.749311+00:00","upload_last_error":"该账号文件上传额度已耗尽",
-		 "limits_progress":[{"feature_name":"image_gen","remaining":0}],"success":61,"fail":10,"registration_request_id":"req-1","totp_secret":"x"},
+		 "limits_progress":[{"feature_name":"image_gen","remaining":0}],"text_usage_total":91,"text_usage_at_refresh":80,"success":61,"fail":10,"registration_request_id":"req-1","totp_secret":"x"},
 		{"access_token":"`+testToken("bad@example.com")+`","email":"bad@example.com","status":"异常","quota":3,
 		 "quarantined_at":"2026-11-30T01:02:03+00:00","quarantine_event":"remote_info","quarantine_reason":"401"},
 		{"access_token":"not-a-jwt","email":"broken@example.com"}
@@ -58,7 +58,7 @@ func TestLegacyAccounts(t *testing.T) {
 	}
 	ok := items[0]
 	if ok.Status != repository.StatusLimited || ok.CreatedAt != "2026-11-26T16:04:54Z" || *ok.LastUsedAt != "2026-12-02T16:34:00Z" || ok.LastRefreshAt != nil ||
-		*ok.ResetAfter != "2026-12-03T15:53:40Z" || *ok.UploadRemaining != 15 || ok.Success != 61 || *ok.RegistrationRequestID != "req-1" || len(ok.LimitsProgress) != 1 || ok.QuarantinedAt != nil {
+		*ok.ResetAfter != "2026-12-03T15:53:40Z" || *ok.UploadRemaining != 15 || ok.Success != 61 || *ok.RegistrationRequestID != "req-1" || len(ok.LimitsProgress) != 1 || ok.QuarantinedAt != nil || ok.TextUsageTotal != 91 || ok.TextUsageAtRefresh != 80 {
 		t.Fatalf("account = %+v", ok)
 	}
 	bad := items[1]

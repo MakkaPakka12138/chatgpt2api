@@ -52,6 +52,7 @@ func main() {
 	imageAPITasks := service.NewImageAPITaskService(repo, aiService, accountService, logService, cfg)
 	accountSupply := service.NewAccountSupplyService(repo, accountService, cfg)
 	imageAPITasks.SetSupply(accountSupply)
+	aiService.SetSupply(accountSupply)
 	accountSupply.SetDemand(imageAPITasks.DemandSnapshot)
 	if err := imageAPITasks.Load(context.Background()); err != nil {
 		log.Fatal(err)

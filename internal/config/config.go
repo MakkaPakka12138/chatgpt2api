@@ -91,6 +91,12 @@ type Registration struct {
 	DemandEnabled         *bool  `yaml:"demand_enabled,omitempty" json:"demand_enabled"`
 	PatrolEnabled         *bool  `yaml:"patrol_enabled,omitempty" json:"patrol_enabled"`
 	LegacyEnabled         *bool  `yaml:"enabled,omitempty" json:"enabled"`
+	// TextEnabled 对话补号：维护可用对话账号数和剩余对话总额度，默认关闭
+	TextEnabled           *bool  `yaml:"text_enabled,omitempty" json:"text_enabled"`
+	MinImageQuota         *int   `yaml:"min_image_quota,omitempty" json:"min_image_quota"`
+	MinTextAccounts       *int   `yaml:"min_text_accounts,omitempty" json:"min_text_accounts"`
+	MinTextQuota          *int   `yaml:"min_text_quota,omitempty" json:"min_text_quota"`
+	TextAccountCapacity   *int   `yaml:"text_account_capacity,omitempty" json:"text_account_capacity"`
 	WantRefreshToken      bool   `yaml:"want_refresh_token" json:"want_refresh_token"`
 	MinReadyAccounts      *int   `yaml:"min_ready_accounts,omitempty" json:"min_ready_accounts"`
 	MinReadyQuota         *int   `yaml:"min_ready_quota,omitempty" json:"min_ready_quota"`
@@ -112,7 +118,12 @@ type RegistrationSettings struct {
 	Enabled               bool   `json:"enabled"`
 	DemandEnabled         bool   `json:"demand_enabled"`
 	PatrolEnabled         bool   `json:"patrol_enabled"`
+	TextEnabled           bool   `json:"text_enabled"`
 	WantRefreshToken      bool   `json:"want_refresh_token"`
+	MinImageQuota         int    `json:"min_image_quota"`
+	MinTextAccounts       int    `json:"min_text_accounts"`
+	MinTextQuota          int    `json:"min_text_quota"`
+	TextAccountCapacity   int    `json:"text_account_capacity"`
 	MinReadyAccounts      int    `json:"min_ready_accounts"`
 	MinReadyQuota         int    `json:"min_ready_quota"`
 	MaxConcurrency        int    `json:"max_concurrency"`
@@ -142,10 +153,15 @@ func (r Registration) Normalized() RegistrationSettings {
 	if r.PatrolEnabled != nil {
 		result.PatrolEnabled = *r.PatrolEnabled
 	}
-	result.Enabled = result.DemandEnabled || result.PatrolEnabled
+	result.TextEnabled = r.TextEnabled != nil && *r.TextEnabled
+	result.Enabled = result.DemandEnabled || result.PatrolEnabled || result.TextEnabled
 	result.HasAPIKey = result.APIKey != ""
 	result.MinReadyAccounts = clampSetting(r.MinReadyAccounts, 5, 0, 100)
 	result.MinReadyQuota = clampSetting(r.MinReadyQuota, 3, 1, 25)
+	result.MinImageQuota = clampSetting(r.MinImageQuota, 30, 0, 1000000)
+	result.MinTextAccounts = clampSetting(r.MinTextAccounts, 5, 0, 100)
+	result.MinTextQuota = clampSetting(r.MinTextQuota, 100, 0, 1000000)
+	result.TextAccountCapacity = clampSetting(r.TextAccountCapacity, 50, 1, 10000)
 	result.MaxConcurrency = clampSetting(r.MaxConcurrency, 3, 1, 20)
 	result.GenerationConcurrency = clampSetting(r.GenerationConcurrency, 3, 1, 16)
 	result.AccountCapacity = clampSetting(r.AccountCapacity, 25, 1, 1000)
@@ -189,10 +205,15 @@ func (c *Config) UpdateRegistration(changes map[string]any) (RegistrationSetting
 	for key, value := range previous {
 		merged[key] = value
 	}
+	// 只传 enabled 的旧调用方：两个图片补号开关跟随它；关闭时也停止对话补号，开启不隐式启用对话补号
 	if _, ok := changes["enabled"]; ok {
-		if _, demand := changes["demand_enabled"]; !demand {
-			if _, patrol := changes["patrol_enabled"]; !patrol {
-				changes["demand_enabled"], changes["patrol_enabled"] = changes["enabled"], changes["enabled"]
+		_, demand := changes["demand_enabled"]
+		_, patrol := changes["patrol_enabled"]
+		_, text := changes["text_enabled"]
+		if !demand && !patrol && !text {
+			changes["demand_enabled"], changes["patrol_enabled"] = changes["enabled"], changes["enabled"]
+			if enabled, _ := changes["enabled"].(bool); !enabled {
+				changes["text_enabled"] = false
 			}
 		}
 	}

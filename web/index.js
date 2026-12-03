@@ -1979,6 +1979,10 @@ Alpine.data("settings", () => ({
   registrationNumbers: [
     { key: "min_ready_accounts", label: "最低可用账号数", desc: "巡查补号的目标储备；设为 0 时巡查补号不再注册（0–100）。", unit: "个" },
     { key: "min_ready_quota", label: "每号储备额度", desc: "账号至少剩余这么多张才计入可用储备（1–25）。", unit: "张" },
+    { key: "min_image_quota", label: "图片总额度储备", desc: "任一图片补号开启时，号池剩余生图总额度不低于该值；0 为不限制（0–1000000）。", unit: "张" },
+    { key: "min_text_accounts", label: "最低对话账号数", desc: "对话补号的目标：有对话额度的账号数，额度未知的账号也计入（0–100）。", unit: "个" },
+    { key: "min_text_quota", label: "对话总额度储备", desc: "对话补号的目标：号池剩余对话总次数；0 为不限制（0–1000000）。", unit: "次" },
+    { key: "text_account_capacity", label: "新账号预计对话额度", desc: "估算对话缺口时每个新账号能用的对话次数（1–10000）。", unit: "次" },
     { key: "max_concurrency", label: "最大注册并发", desc: "同时进行的托管注册上限（1–20）。", unit: "个" },
     { key: "generation_concurrency", label: "图片任务并发", desc: "/api/image-tasks 同时生成的任务数（1–16）。", unit: "个" },
     { key: "account_capacity", label: "新账号预计额度", desc: "估算缺号时每个新账号能出的图片数，实际以刷新验证为准（1–1000）。", unit: "张" },

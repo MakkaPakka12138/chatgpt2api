@@ -28,8 +28,6 @@ var legacyDirectKeys = []string{"base_url", "proxy", "global_system_prompt", "de
 var legacyImageKeys = map[string]string{"image_retention_days": "retention_days", "image_poll_timeout_secs": "poll_timeout_secs", "image_poll_interval_secs": "poll_interval_secs", "image_poll_initial_wait_secs": "poll_initial_wait_secs", "image_account_concurrency": "account_concurrency", "image_min_free_mb": "min_free_mb", "image_storage": "storage"}
 var legacyAccountKeys = map[string]string{"refresh_account_interval_minute": "refresh_interval_minute", "auto_remove_invalid_accounts": "auto_remove_invalid", "account_scheduling_mode": "scheduling_mode", "image_remove_conversation_after_result": "remove_conversation_after_result"}
 
-// legacyRegistrationDropped 是原版已不再使用的文本账号储备字段。
-var legacyRegistrationDropped = []string{"text_enabled", "min_image_quota", "min_text_accounts", "min_text_quota", "text_account_capacity"}
 
 // LegacyConfig 把原 config.json 转成 Go 版 config.yaml 的内容。
 // imageModel 是对外的生图模型名，原版调用方默认使用 gpt-image-2。
@@ -73,9 +71,6 @@ func LegacyConfig(path string, imageModel string) (map[string]any, LegacyConfigR
 		copied := map[string]any{}
 		for name, value := range registration {
 			copied[name] = value
-		}
-		for _, name := range legacyRegistrationDropped {
-			delete(copied, name)
 		}
 		result["registration"], handled["registration"] = copied, true
 		report.Migrated = append(report.Migrated, "registration")
@@ -182,6 +177,9 @@ func legacyAccount(raw map[string]any) (repository.Account, error) {
 		}
 	}
 	item.RegistrationRequestID = legacyOptional(raw["registration_request_id"])
+	item.TextUsageTotal, item.TextUsageAtRefresh = legacyInt(raw["text_usage_total"]), legacyInt(raw["text_usage_at_refresh"])
+	item.TextBlockedUntil = legacyTime(raw["text_blocked_until"])
+	item.TextLastError = legacyOptional(raw["text_last_error"])
 	return item, nil
 }
 

@@ -218,7 +218,7 @@ func (s *AccountService) Account(ctx context.Context, token string) (repository.
 }
 
 func (s *AccountService) MarkTextUsed(ctx context.Context, token string) error {
-	err := s.repo.TouchAccount(ctx, tokenEmail(token), time.Now().UTC().Format(time.RFC3339))
+	err := s.repo.MarkTextUsed(ctx, tokenEmail(token), time.Now().UTC().Format(time.RFC3339))
 	if errors.Is(err, repository.ErrNotFound) {
 		return nil
 	}
@@ -239,14 +239,30 @@ func (s *AccountService) TextTokenForModel(ctx context.Context, excluded map[str
 	for token := range excluded {
 		emails = append(emails, tokenEmail(token))
 	}
-	item, err := s.repo.NextTextAccount(ctx, types, emails, s.sequential())
-	if errors.Is(err, repository.ErrNotFound) {
-		return "", fmt.Errorf("model %q is not available to any active account", model)
-	}
+	candidates, err := s.repo.TextCandidates(ctx, types, emails, s.sequential())
 	if err != nil {
 		return "", err
 	}
-	return s.refreshToken(ctx, item, false)
+	// 优先有对话额度的账号，其次额度未知的账号；额度用尽的账号不再调度
+	now := time.Now()
+	var unknown *repository.Account
+	for index := range candidates {
+		switch TextQuotaState(candidates[index], now) {
+		case TextQuotaReady:
+			return s.refreshToken(ctx, candidates[index], false)
+		case TextQuotaUnknown:
+			if unknown == nil {
+				unknown = &candidates[index]
+			}
+		}
+	}
+	if unknown != nil {
+		return s.refreshToken(ctx, *unknown, false)
+	}
+	if len(candidates) > 0 || model == "auto" && s.proxy.config.Registration.Normalized().TextEnabled {
+		return "", ErrNoTextAccount
+	}
+	return "", fmt.Errorf("model %q is not available to any active account", model)
 }
 
 func (s *AccountService) RefreshToken(ctx context.Context, token string, force bool) (string, error) {
@@ -859,6 +875,7 @@ func (s *AccountService) remoteInfo(ctx context.Context, token string) (reposito
 	if err != nil {
 		return repository.Account{}, err
 	}
+	usageAtRefresh := item.TextUsageTotal
 	limits, err := chatgpt.NewOpenAIBackendAPI(active, s.proxy.AccountProxy(item), s.proxy, s.proxy.config).WithAccountID(item.AccountID).Limits(ctx)
 	if err != nil && invalidTokenError(err) {
 		refreshed, _ := s.refreshToken(ctx, item, true)
@@ -887,6 +904,8 @@ func (s *AccountService) remoteInfo(ctx context.Context, token string) (reposito
 	}
 	item.LastError = nil
 	values := map[string]any{"quota": item.Quota, "remaining": item.Remaining, "reset_after": item.ResetAfter, "status": item.Status, "last_error": nil, "upload_remaining": nil, "upload_reset_at": limits.UploadResetAt}
+	// 额度以上游为准；刷新期间完成的对话仍按本地次数扣减，避免被远程结果覆盖
+	values["text_usage_at_refresh"] = usageAtRefresh
 	// map 更新不会经过 GORM 的 JSON 序列化器，先编码再写入
 	if encoded, err := json.Marshal(limits.Items); err == nil && limits.Items != nil {
 		values["limits_progress"] = string(encoded)
@@ -1061,6 +1080,12 @@ func mergeImportedAccount(current repository.Account, incoming repository.Accoun
 	}
 	if incoming.LimitsProgress == nil {
 		incoming.LimitsProgress = current.LimitsProgress
+	}
+	if incoming.TextUsageTotal == 0 {
+		incoming.TextUsageTotal, incoming.TextUsageAtRefresh = current.TextUsageTotal, current.TextUsageAtRefresh
+	}
+	if incoming.TextBlockedUntil == nil {
+		incoming.TextBlockedUntil, incoming.TextLastError = current.TextBlockedUntil, current.TextLastError
 	}
 	// 重新导入隔离账号时放回号池（隔离字段保持为空），随后的刷新会验证状态。
 	incoming.ID = current.ID

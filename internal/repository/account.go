@@ -44,6 +44,11 @@ type Account struct {
 	LimitsProgress []map[string]any `gorm:"type:text;serializer:json"`
 	// RegistrationRequestID 是注册服务（C）托管注册的请求号，用于入池后对账
 	RegistrationRequestID *string `gorm:"size:64;index"`
+	// 对话额度：刷新时记下当时的累计对话次数，剩余额度 = 上游剩余 - 刷新后本地已用次数
+	TextUsageTotal     int     `gorm:"not null;default:0"`
+	TextUsageAtRefresh int     `gorm:"not null;default:0"`
+	TextBlockedUntil   *string `gorm:"size:64"`
+	TextLastError      *string `gorm:"type:text"`
 }
 
 func (Account) TableName() string { return "accounts" }
@@ -187,6 +192,37 @@ func (r *Repository) NextTextAccount(ctx context.Context, types []string, exclud
 		return Account{}, err
 	}
 	return item, nil
+}
+
+// TextCandidates 返回可用于对话的全部候选账号，排序规则与 NextTextAccount 相同，
+// 由调用方再按对话额度状态挑选。
+func (r *Repository) TextCandidates(ctx context.Context, types []string, excludedEmails []string, sequential bool) ([]Account, error) {
+	db := notQuarantined(r.db.WithContext(ctx)).Where("access_token <> '' AND status NOT IN ?", []string{"禁用", "异常"})
+	if types != nil {
+		db = db.Where("type IN ?", types)
+	}
+	if len(excludedEmails) > 0 {
+		db = db.Where("email NOT IN ?", excludedEmails)
+	}
+	order := "COALESCE(last_used_at, '') ASC, id ASC"
+	if sequential {
+		order = "id ASC"
+	}
+	var items []Account
+	err := db.Order(order).Find(&items).Error
+	return items, err
+}
+
+// MarkTextUsed 记录一次成功的对话：更新最近使用时间并累加对话次数。
+func (r *Repository) MarkTextUsed(ctx context.Context, email string, now string) error {
+	result := r.db.WithContext(ctx).Model(&Account{}).Where("email = ?", email).Updates(map[string]any{"last_used_at": now, "text_usage_total": gorm.Expr("text_usage_total + 1")})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (r *Repository) AccountByEmail(ctx context.Context, email string) (Account, error) {

@@ -46,6 +46,9 @@ type RegistrationOrder struct {
 	Error     string  `gorm:"type:text;not null" json:"error,omitempty"`
 	CreatedAt float64 `gorm:"not null" json:"created_at"`
 	UpdatedAt float64 `gorm:"not null" json:"updated_at"`
+	// 入池验证要求：生图额度、对话额度（对话补号产生的订单）；两者都为 false 的旧记录按需要生图额度处理
+	RequireImage bool `gorm:"not null;default:false" json:"require_image"`
+	RequireText  bool `gorm:"not null;default:false" json:"require_text"`
 }
 
 func (RegistrationOrder) TableName() string { return "registration_orders" }
