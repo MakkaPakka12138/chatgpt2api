@@ -11,6 +11,7 @@
   - 圆角取 `--radius-control` / `--radius-panel` / `--radius-dialog`；子元素圆角 = 父圆角 − 内边距。
   - 卡片用 `--color-surface-muted` 灰底，不加描边；表格、表单、侧栏等主体区域保持白底，表格直接铺在页面上用行线区分；阴影只给下拉、弹窗。
   - 输入框、下拉、复选框用浅描边，聚焦只加深边框；选中状态用浅灰描边。
+- 主题：浅色 / 深色共用同一套语义 Token，深色只在 `:root[data-theme="dark"]` 重定义取值；新增颜色先加语义 Token 并给两种主题各定一个值，不在页面样式里判断主题。依赖颜色的 JS 绘制（如图表）监听 `themechange` 事件重绘。
 - 布局：内容页根节点 `.page`，首行 `.page-head`；全高工作区用 `.workspace`；排列用 `.vstack`、`.row`、`.grid`；卡片 `.panel`，主体区域 `.panel.panel-flush`。普通页面只保留一层纵向滚动，表格、列表不设限高。
 - 设置页：左侧 `.settings-nav` + `.nav-item` 分组，右侧每行 `.setting-row`（名称加一行说明在左，控件在右），长控件用 `.setting-row-block`；右上角放「撤销」与「保存」，无改动时禁用，有未保存改动的分组显示圆点，保存只提交有改动的分组。
 - 弹窗默认 560px 宽，`modal-md` 720px，`modal-wide` 880px，高度内部滚动；详情多时在 `.modal-head` 放分段控件分 Tab，关闭按钮放标题行右侧，关键状态用 `.inline-stats`。

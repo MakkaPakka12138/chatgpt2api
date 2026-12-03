@@ -50,6 +50,10 @@
   --color-info-soft: var(--palette-blue-50);
   --color-overlay: rgb(24 24 27 / 40%);
   --color-scrim: rgb(9 9 11 / 88%);
+  --color-selection: var(--palette-gray-200);
+  --color-code: var(--palette-gray-900);
+  --color-code-text: var(--palette-gray-100);
+  --color-shimmer: rgb(255 255 255 / 65%);
 
   /* 图表序列色：成功、失败、进行中与对比序列固定顺序 */
   --chart-1: var(--palette-green-300);
@@ -143,6 +147,59 @@
   --noise: 0;
 }
 
+/*
+ * 暗色主题：只重定义色板引用的语义 Token 与 daisyUI 映射，页面样式不变。
+ * <html data-theme="dark"> 由 index.html 头部脚本按“跟随系统 / 浅色 / 深色”偏好设置。
+ */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --color-surface: #161618;
+  --color-surface-muted: #1f1f23;
+  --color-surface-chip: #26262b;
+  --color-surface-hover: #2a2a30;
+  --color-surface-inverse: #f4f4f5;
+  --color-border: #2c2c32;
+  --color-border-strong: #3d3d45;
+  --color-text: #ececef;
+  --color-text-secondary: #c8c8ce;
+  --color-text-muted: #9a9aa3;
+  --color-text-subtle: #6b6b74;
+  --color-text-inverse: #18181b;
+  --color-success: #34c46a;
+  --color-success-soft: rgb(52 196 106 / 14%);
+  --color-warning: #f0a23b;
+  --color-warning-soft: rgb(240 162 59 / 14%);
+  --color-danger: #f05252;
+  --color-danger-soft: rgb(240 82 82 / 14%);
+  --color-info: #5b8def;
+  --color-info-soft: rgb(91 141 239 / 15%);
+  --color-overlay: rgb(0 0 0 / 60%);
+  --color-scrim: rgb(0 0 0 / 92%);
+  --color-selection: #3a3a42;
+  --color-code: #0d0d0f;
+  --color-code-text: #e4e4e7;
+  --color-shimmer: rgb(255 255 255 / 8%);
+
+  --chart-1: #3fa86a;
+  --chart-2: #e05252;
+  --chart-3: #4a4a52;
+  --chart-4: #8b7cf6;
+  --chart-grid: #26262b;
+
+  --shadow-popover: 0 12px 32px -12px rgb(0 0 0 / 60%), 0 0 0 1px var(--color-border);
+  --shadow-dialog: 0 24px 64px -24px rgb(0 0 0 / 70%), 0 0 0 1px var(--color-border);
+
+  --color-primary: #f4f4f5;
+  --color-primary-content: #18181b;
+  --color-neutral: #f4f4f5;
+  --color-neutral-content: #18181b;
+  --color-info-content: #0b1220;
+  --color-success-content: #07150c;
+  --color-warning-content: #1a1004;
+  --color-error-content: #1b0606;
+}
+
 /* 连续圆角（超椭圆）：浏览器支持时启用，同时放大半径保持与普通圆角相同的视觉尺寸 */
 @supports (corner-shape: squircle) {
   :root {
@@ -186,7 +243,7 @@ a {
 }
 
 ::selection {
-  background: var(--palette-gray-200);
+  background: var(--color-selection);
 }
 
 .code ::selection, .code::selection {
@@ -939,8 +996,8 @@ ui-pager {
   overflow-x: auto;
   padding: var(--space-3) var(--space-4);
   border-radius: var(--radius-sm);
-  background: var(--color-surface-inverse);
-  color: var(--palette-gray-100);
+  background: var(--color-code);
+  color: var(--color-code-text);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   line-height: 1.7;
@@ -1201,8 +1258,8 @@ ui-pager {
   overflow-x: auto;
   padding: var(--space-3) var(--space-4);
   border-radius: var(--radius-sm);
-  background: var(--color-surface-inverse);
-  color: var(--palette-gray-100);
+  background: var(--color-code);
+  color: var(--color-code-text);
   font-size: var(--text-xs);
 }
 
@@ -1563,7 +1620,7 @@ ui-model {
   content: "";
   position: absolute;
   inset: 0;
-  background: linear-gradient(100deg, transparent 30%, rgb(255 255 255 / 0.65) 50%, transparent 70%);
+  background: linear-gradient(100deg, transparent 30%, var(--color-shimmer) 50%, transparent 70%);
   transform: translateX(-100%);
   animation: chat-task-sweep 1.6s ease-in-out infinite;
   pointer-events: none;
@@ -1913,7 +1970,7 @@ button.nav-item {
 }
 
 .code.copyable:hover {
-  background: var(--color-surface-inverse);
+  background: var(--color-code);
 }
 
 @media (max-width: 1023px) {

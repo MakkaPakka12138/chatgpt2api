@@ -429,6 +429,7 @@ Alpine.data("login", () => ({
 Alpine.data("overview", () => {
   let chart;
   const timers = {};
+  let redraw;
 
   return {
     period: "24h",
@@ -441,6 +442,13 @@ Alpine.data("overview", () => {
     modelSize: 8,
 
     init() {
+      // 图表颜色在创建时从 Token 读取，切换主题后重建
+      redraw = () => {
+        chart?.destroy();
+        chart = undefined;
+        if (this.calls) this.drawChart();
+      };
+      addEventListener("themechange", redraw);
       this.poll("calls", 30000);
       this.poll("system", 5000);
       this.$watch("period", () => {
@@ -453,6 +461,7 @@ Alpine.data("overview", () => {
     },
 
     destroy() {
+      removeEventListener("themechange", redraw);
       Object.values(timers).forEach(clearTimeout);
       chart?.destroy();
     },
@@ -2388,6 +2397,41 @@ Alpine.store("app", {
     navigate("/login");
   },
 });
+
+/** 主题：跟随系统 / 浅色 / 深色，偏好存在本机浏览器；首屏由 index.html 头部脚本先行应用，避免闪烁。 */
+const THEMES = { system: { label: "跟随系统", icon: "monitor" }, light: { label: "浅色", icon: "sun" }, dark: { label: "深色", icon: "moon" } };
+const darkQuery = matchMedia("(prefers-color-scheme: dark)");
+Alpine.store("theme", {
+  pref: (() => {
+    try {
+      return THEMES[localStorage.getItem("theme")] ? localStorage.getItem("theme") : "system";
+    } catch {
+      return "system";
+    }
+  })(),
+  get info() {
+    return THEMES[this.pref];
+  },
+  get tip() {
+    return `主题：${this.info.label}（点击切换）`;
+  },
+  apply() {
+    const dark = this.pref === "dark" || (this.pref === "system" && darkQuery.matches);
+    if (document.documentElement.dataset.theme === (dark ? "dark" : "light")) return;
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", getComputedStyle(document.documentElement).getPropertyValue("--color-surface").trim());
+    dispatchEvent(new Event("themechange"));
+  },
+  cycle() {
+    const order = Object.keys(THEMES);
+    this.pref = order[(order.indexOf(this.pref) + 1) % order.length];
+    try {
+      localStorage.setItem("theme", this.pref);
+    } catch {}
+    this.apply();
+  },
+});
+darkQuery.addEventListener("change", () => Alpine.store("theme").apply());
 
 Alpine.store("toast", { items: [] });
 
