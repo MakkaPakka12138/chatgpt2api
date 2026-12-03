@@ -21,28 +21,24 @@
 - SSH：`server@192.168.3.3`（异地组网时为 `10.73.101.38`）；部署目录：`/home/server/code/chatgpt2api`。
 - 容器：`chatgpt2api`，服务名 `app`，端口 `13000:80`；运行镜像 `chatgpt2api-fork:20261127-feishu`。
 - 原挂载：`./data` → `/app/data`，`./config.json` → `/app/config.json`；`docker-compose.yml` 没有 healthcheck。
-- 服务器无法访问 Docker Hub，但有 `alpine:3.22` 且能访问 Alpine 软件源，因此在本地交叉编译后用 `deploy/Dockerfile.prebuilt` 构建镜像。
+- 服务器无法访问 Docker Hub，但能访问 GHCR，因此镜像由 GitHub Actions 构建。
 
-## 1. 本地构建并上传源码
+## 1. 发布镜像
 
-```bash
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o deploy/chatgpt2api-linux-amd64 .
-git archive --format=tar.gz -o chatgpt2api-go.tar.gz HEAD
-```
+推送到 `main`（或推送 `v*` 标签）后，`.github/workflows/docker-publish.yml` 构建 linux/amd64 与 linux/arm64 镜像并推送到 `ghcr.io/makkapakka12138/chatgpt2api`，标签为 `main` 和 `sha-<7 位提交>`。fork 仓库首次使用需在 Actions 页启用工作流；镜像包默认私有，服务器需 `docker login ghcr.io`（只读 `read:packages` 令牌），或在包设置里改为公开。
 
-把 `chatgpt2api-go.tar.gz` 和 `deploy/chatgpt2api-linux-amd64` 上传到服务器，解压到 `/home/server/code/chatgpt2api-go`，二进制放到其中的 `deploy/` 下。
-
-## 2. 构建镜像（原容器继续服务）
+## 2. 拉取镜像（原容器继续服务）
 
 ```bash
 cd /home/server/code/chatgpt2api
-cp /home/server/code/chatgpt2api-go/deploy/compose.fork.override.yml compose.go.override.yml
+curl -fsSL -o compose.go.override.yml https://raw.githubusercontent.com/MakkaPakka12138/chatgpt2api/main/deploy/compose.fork.override.yml
 install -d -m 700 data-v2
 install -m 600 /dev/null config.yaml
-docker compose -f docker-compose.yml -f compose.go.override.yml build app
+export CHATGPT2API_IMAGE=ghcr.io/makkapakka12138/chatgpt2api:sha-<提交>
+docker pull "$CHATGPT2API_IMAGE"
 ```
 
-注意另存为 `compose.go.override.yml`，不要覆盖原有的 `compose.fork.override.yml`。
+另存为 `compose.go.override.yml`，不要覆盖原有的 `compose.fork.override.yml`。之后的 `docker compose` 命令都在设置了 `CHATGPT2API_IMAGE` 的同一个 shell 里执行，或写进部署目录的 `.env`。
 
 ## 3. 切换前检查
 

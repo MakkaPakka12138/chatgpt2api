@@ -27,5 +27,3 @@ debug
 artifacts
 .DS_Store
 
-# 交叉编译产物
-deploy/chatgpt2api-linux-amd64

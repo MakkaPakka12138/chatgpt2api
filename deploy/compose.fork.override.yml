@@ -1,13 +1,11 @@
 # 与服务器原有 docker-compose.yml 一起使用（在服务器上另存为 compose.go.override.yml，
 # 不要覆盖原 Python 版的 compose.fork.override.yml）。
+# 镜像由 GitHub Actions 构建并推送到 GHCR；部署时用 CHATGPT2API_IMAGE 固定到 sha-<提交> 标签便于回滚。
 # 使用新的数据目录 data-v2 和 config.yaml，原 data/、config.json 保持不动以便回滚。
 # Compose 按容器路径合并挂载：./data-v2 替换 ./data 挂到 /app/data。
 services:
   app:
-    image: chatgpt2api-fork:go-20261203
-    build:
-      context: /home/server/code/chatgpt2api-go
-      dockerfile: deploy/Dockerfile.prebuilt
+    image: ${CHATGPT2API_IMAGE:-ghcr.io/makkapakka12138/chatgpt2api:main}
     stop_grace_period: 60s
     environment:
       TZ: Asia/Shanghai
