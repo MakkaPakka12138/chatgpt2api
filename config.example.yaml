@@ -16,6 +16,20 @@ default_upstream_model_name: auto
 # 对外提供的生图模型名称，留空使用 gpt-image-2.6
 image_model_name: gpt-image-2.6
 
+# 与 image_model_name 等价的生图模型名，不填时默认如下
+# image_model_aliases: [gpt-image-2, gpt-image-2.5-sunburst, gpt-image-2.5-flare, gpt-image-2.6-sunburst, gpt-image-2.6-flare]
+
+# 邮箱额度接口（返回 {code: 0, data: {quota_left, quota_total, quota_used}}），可在设置 → 告警通知修改
+# mail_quota_url: ""
+
+# 飞书告警机器人；也可用环境变量 FEISHU_WEBHOOK_URL、FEISHU_SECRET
+# feishu_notify:
+#   enabled: true
+#   webhook_url: ""
+#   secret: ""
+#   account_empty_minutes: 10   # 连续多少分钟没有可用账号时告警
+#   mail_quota_percent: 10      # 邮箱剩余额度低于该比例时告警
+
 # 模型默认思维强度（auto/low/medium/high/standard/extended/xhigh/max/ultra，取决于账号与模型）
 default_thinking_effort: auto
 

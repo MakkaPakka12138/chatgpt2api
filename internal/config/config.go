@@ -29,6 +29,11 @@ type Config struct {
 	Resilience     Resilience      `yaml:"upstream_resilience" json:"upstream_resilience"`
 	ProxyPool      ProxyPool       `yaml:"proxy_pool" json:"proxy_pool"`
 	Registration   Registration    `yaml:"registration" json:"-"`
+	// ImageModelAliases 是与 image_model_name 等价的生图模型名，沿用原 Python 版的白名单
+	ImageModelAliases []string `yaml:"image_model_aliases" json:"image_model_aliases"`
+	// MailQuotaURL 是邮箱额度查询地址，通常包含 API 密钥，只在专用接口里以“已设置”展示
+	MailQuotaURL string       `yaml:"mail_quota_url" json:"-"`
+	Feishu       FeishuNotify `yaml:"feishu_notify" json:"-"`
 	MaxUploadMB    int64           `yaml:"max_upload_mb" json:"max_upload_mb"`
 	Port           string          `yaml:"-" json:"-"`
 	Bind           string          `yaml:"-" json:"-"`
@@ -355,6 +360,9 @@ func Load(path string) (*Config, error) {
 	if _, ok := cfg.raw["upstream_resilience"]; !ok {
 		cfg.Resilience = defaultResilience()
 	}
+	if _, ok := cfg.raw["image_model_aliases"]; !ok {
+		cfg.ImageModelAliases = defaultImageModelAliases()
+	}
 	cfg.DatabaseURL = os.Getenv("DATABASE_URL")
 	if cfg.DatabaseURL == "" {
 		cfg.DatabaseURL = "sqlite:///" + filepath.Join("data", "chatgpt2api.db")
@@ -450,7 +458,7 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	}
 	c.raw["image"], c.raw["account"] = image, account
 	for key, value := range values {
-		if key != "api-key" {
+		if key != "api-key" && key != "mail_quota_url" && key != "feishu_notify" {
 			if key == "proxy_runtime" {
 				value = preserveClearance(c.raw[key], value)
 			}
@@ -470,6 +478,10 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	}
 	c.Proxy, c.BaseURL, c.SystemPrompt, c.DefaultModel, c.ThinkingEffort, c.Account, c.Image, c.ProxyRuntime, c.Cache = current.Proxy, current.BaseURL, current.SystemPrompt, current.DefaultModel, current.ThinkingEffort, current.Account, current.Image, current.ProxyRuntime, current.Cache
 	c.Resilience, c.ProxyPool, c.Registration = defaultResilience(), current.ProxyPool, current.Registration
+	c.ImageModelAliases, c.MailQuotaURL, c.Feishu = current.ImageModelAliases, current.MailQuotaURL, current.Feishu
+	if _, ok := c.raw["image_model_aliases"]; !ok {
+		c.ImageModelAliases = defaultImageModelAliases()
+	}
 	if _, ok := c.raw["upstream_resilience"]; ok {
 		c.Resilience = current.Resilience
 	}
@@ -487,7 +499,10 @@ func (c *Config) publicLocked() map[string]any {
 	result := publicCopy(c.raw)
 	delete(result, "image")
 	delete(result, "account")
+	delete(result, "mail_quota_url")
+	delete(result, "feishu_notify")
 	result["image_model_name"] = c.ImageModelName
+	result["image_model_aliases"] = c.ImageModelAliases
 	result["image_retention_days"] = c.Image.RetentionDays
 	result["image_poll_timeout_secs"] = c.Image.PollTimeoutSeconds
 	result["image_poll_interval_secs"] = c.Image.PollIntervalSeconds

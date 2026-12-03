@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"os/signal"
 	"syscall"
 	"time"
@@ -18,6 +19,12 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "migrate-legacy" {
+		if err := migrateLegacy(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	cfg, err := config.Load("config.yaml")
@@ -49,6 +56,8 @@ func main() {
 	if err := imageAPITasks.Load(context.Background()); err != nil {
 		log.Fatal(err)
 	}
+	mailQuota := service.NewMailQuotaService(cfg)
+	alertService := service.NewAlertService(accountService, mailQuota, cfg)
 	audioService := service.NewAudioService(accountService, logService, proxyService, cfg)
 	authService := service.NewAuthService(repo, cfg.APIKey)
 	taskService := service.NewTaskService(repo, aiService, cfg)
@@ -69,6 +78,7 @@ func main() {
 	handler.NewAccountHandler(accountService, proxyPool).RegisterRoutes(admin)
 	handler.NewProxyPoolHandler(proxyPool, accountService, poolStatus, proxyService).SetSupply(accountSupply).RegisterRoutes(admin)
 	handler.NewRegistrationHandler(cfg, accountSupply).RegisterRoutes(admin)
+	handler.NewAlertHandler(cfg, mailQuota, alertService).RegisterRoutes(admin)
 	handler.NewImageAPITaskHandler(imageAPITasks).RegisterRoutes(api)
 	authHandler.RegisterRoutes(admin)
 	systemHandler.RegisterRoutes(admin)
@@ -92,6 +102,7 @@ func main() {
 	go poolStatus.Run(ctx)
 	go imageAPITasks.Run(ctx)
 	go accountSupply.Run(ctx)
+	go alertService.Run(ctx)
 	server := &http.Server{Addr: net.JoinHostPort(cfg.Bind, cfg.Port), Handler: engine, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()

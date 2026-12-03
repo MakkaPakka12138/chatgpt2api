@@ -2,6 +2,7 @@ package handler
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
@@ -30,7 +31,7 @@ func (h *CatalogHandler) list(c *gin.Context) {
 	data := make([]gin.H, 0, len(ids))
 	for _, id := range ids {
 		item := gin.H{"id": id, "object": "model", "created": 0, "owned_by": "chatgpt2api", "permission": []any{}, "root": id, "parent": nil}
-		if id == h.config.ImageModelName {
+		if id == h.config.ImageModelName || slices.Contains(h.config.ImageModelAliases, id) {
 			item["type"] = "image"
 		}
 		data = append(data, item)

@@ -1024,6 +1024,7 @@ Alpine.data("accounts", () => {
     statuses: { 正常: "badge-success", 限流: "badge-warning", 异常: "badge-error", 禁用: "badge-neutral" },
     jobStatus: JOB_STATUS,
 
+    mailQuota: null,
     summary: null,
     items: [],
     types: [],
@@ -1071,6 +1072,7 @@ Alpine.data("accounts", () => {
       try {
         const [summary, data] = await Promise.all([api("/api/accounts/summary"), api(`/api/accounts?${params}`)]);
         Object.assign(this, { summary, items: data.items, types: data.types, total: data.total, selected: [] });
+        this.loadMailQuota(false);
       } catch (error) {
         toast(error.message);
       } finally {
@@ -1081,6 +1083,20 @@ Alpine.data("accounts", () => {
     reload() {
       this.page = 1;
       this.loadAccounts();
+    },
+
+    /** 邮箱额度：未配置接口时不显示；失败只显示原因，不影响号池。 */
+    async loadMailQuota(refresh) {
+      try {
+        this.mailQuota = await api(`/api/mail-quota${refresh ? "?refresh=1" : ""}`);
+      } catch (error) {
+        if (refresh) toast(error.message);
+      }
+    },
+
+    get mailPercent() {
+      const quota = this.mailQuota?.quota;
+      return quota?.quota_total ? quota.quota_left / quota.quota_total * 100 : null;
     },
 
     get metrics() {
@@ -1783,7 +1799,9 @@ Alpine.data("logs", () => {
     interval: "5",
     detail: null,
     detailTab: "overview",
+    detailLoading: "",
     refreshedAt: "",
+    filters: { keyword: "", status: "", model: "", key_name: "", account: "" },
     label: (key) => LOG_FIELDS[key] ?? key,
     status: (log) => LOG_STATUS[log.detail.status],
     urls: (log) => log.detail.urls ?? [],
@@ -1797,10 +1815,42 @@ Alpine.data("logs", () => {
       this.schedule();
       this.$watch("auto", () => this.schedule());
       this.$watch("interval", () => this.schedule());
+      this.$watch("filters", () => this.go(1, this.size), { deep: true });
     },
 
     destroy() {
       clearInterval(timer);
+    },
+
+    get filtered() {
+      return Object.values(this.filters).some(Boolean);
+    },
+
+    clearFilters() {
+      this.filters = { keyword: "", status: "", model: "", key_name: "", account: "" };
+    },
+
+    /** 列表只带摘要，打开详情时读取完整记录（进度、连接与重试、原始数据）。 */
+    async open(log) {
+      this.detailLoading = log.id;
+      try {
+        const item = await api(`/api/logs/${encodeURIComponent(log.id)}`);
+        this.detailTab = "overview";
+        this.detail = item;
+      } catch (error) {
+        toast(error.message);
+      } finally {
+        this.detailLoading = "";
+      }
+    },
+
+    async reloadDetail() {
+      const id = this.detail?.id;
+      if (!id || this.detail.detail.status !== "running") return;
+      try {
+        const item = await api(`/api/logs/${encodeURIComponent(id)}`);
+        if (this.detail?.id === id) this.detail = item;
+      } catch {}
     },
 
     schedule() {
@@ -1810,10 +1860,10 @@ Alpine.data("logs", () => {
 
     async load() {
       try {
-        const data = await api(`/api/logs?${new URLSearchParams(Object.entries({ ...localRange(this.range), page: this.page, page_size: this.size }).filter(([, value]) => value))}`);
+        const data = await api(`/api/logs?${new URLSearchParams(Object.entries({ ...localRange(this.range), ...this.filters, page: this.page, page_size: this.size }).filter(([, value]) => value))}`);
         this.items = data.items;
         this.total = data.total;
-        if (this.detail) this.detail = data.items.find((log) => log.id === this.detail.id) ?? this.detail;
+        this.reloadDetail();
         this.error = "";
         this.refreshedAt = dayjs().format("HH:mm:ss");
       } catch (error) {
@@ -1870,6 +1920,7 @@ const SETTING_TABS = [
   { key: "proxy", label: "网络代理", fields: ["proxy", "upstream_resilience"] },
   { key: "pool", label: "代理池", fields: [] },
   { key: "registration", label: "账号储备", fields: [] },
+  { key: "alerts", label: "告警通知", fields: [] },
   { key: "clearance", label: "FlareSolverr", fields: ["proxy_runtime"] },
 ];
 
@@ -1929,6 +1980,9 @@ Alpine.data("settings", () => ({
     { key: "failure_backoff_seconds", label: "连续失败后暂停", desc: "连续 3 次注册或入池验证失败后暂停新注册（10–3600）。", unit: "秒" },
   ],
 
+  alerts: null,
+  mailQuota: null,
+
   supplyTimer: null,
 
   init() {
@@ -1936,6 +1990,7 @@ Alpine.data("settings", () => ({
     this.$watch("tab", (tab) => {
       if (tab === "pool") this.loadPool();
       if (tab === "proxy") this.loadFailover();
+      if (tab === "alerts") this.loadAlerts();
       clearInterval(this.supplyTimer);
       if (tab === "registration") {
         this.loadRegistration(true);
@@ -1977,6 +2032,39 @@ Alpine.data("settings", () => ({
       } catch (error) {
         this.supplyConnection = { ok: false, text: error.message };
       }
+    });
+  },
+
+  /* ---------- 告警通知：飞书机器人与邮箱额度，独立保存 ---------- */
+  async loadAlerts() {
+    try {
+      const data = await api("/api/alerts");
+      this.alerts = { ...data.settings, webhook_url: "", secret: "", mail_quota_url: "" };
+      this.mailQuota = data.mail_quota;
+    } catch (error) {
+      toast(error.message);
+    }
+  },
+
+  saveAlerts(extra = {}) {
+    this.run("alerts-save", async () => {
+      const { enabled, webhook_url, secret, mail_quota_url, account_empty_minutes, mail_quota_percent } = this.alerts;
+      const data = await api("/api/alerts/settings", { method: "POST", body: { enabled, webhook_url, secret, mail_quota_url, account_empty_minutes, mail_quota_percent, ...extra } });
+      this.alerts = { ...data.settings, webhook_url: "", secret: "", mail_quota_url: "" };
+      this.mailQuota = data.mail_quota;
+      toast("告警通知设置已保存", "info");
+    });
+  },
+
+  async clearAlertField(field, label) {
+    if (!await confirmDialog({ title: `清除${label}`, text: `清除后需要重新填写${label}。`, ok: "清除" })) return;
+    this.saveAlerts({ [field]: true });
+  },
+
+  testAlerts() {
+    this.run("alerts-test", async () => {
+      await api("/api/alerts/test", { method: "POST" });
+      toast("测试消息已发送，请在飞书群里查看", "info");
     });
   },
 

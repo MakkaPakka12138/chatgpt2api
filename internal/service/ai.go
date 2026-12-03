@@ -577,7 +577,7 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 		request.Model = s.config.ImageModelName
 	}
 	if !s.IsImageModel(request.Model) {
-		err := newImageError(fmt.Errorf("unsupported image model, supported models: %s", s.config.ImageModelName))
+		err := newImageError(fmt.Errorf("unsupported image model, supported models: %s", strings.Join(append([]string{s.config.ImageModelName}, s.config.ImageModelAliases...), ", ")))
 		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
 		return nil, err
 	}
@@ -645,7 +645,10 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 	return results, nil
 }
 
-func (s *AIService) IsImageModel(model string) bool { return model == s.config.ImageModelName }
+// IsImageModel 接受配置的生图模型名及其别名（如 gpt-image-2.5-sunburst），它们走同一条生图链路。
+func (s *AIService) IsImageModel(model string) bool {
+	return model == s.config.ImageModelName || slices.Contains(s.config.ImageModelAliases, model)
+}
 
 // ResumeImage 对已超时但有会话号的生图结果继续轮询 timeout，取到后下载保存。
 func (s *AIService) ResumeImage(ctx context.Context, email string, conversationID string, timeout time.Duration, baseURL string, prompt string) (ImageResult, error) {

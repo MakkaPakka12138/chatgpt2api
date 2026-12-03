@@ -122,3 +122,24 @@ Chat Completions、Responses 和 Messages 在建立连接阶段失败（DNS、�
 ## 用量统计
 
 Go 版使用 `tiktoken-go/tokenizer`，计数表已编译进二进制，运行时不下载，原 Python 版的离线计数文件打包不再需要。
+
+## 飞书告警与邮箱额度
+
+设置 → 告警通知单独保存，立即生效：
+
+- 飞书机器人地址、签名密钥、邮箱额度接口只回显“已设置”，留空保持原值，可单独清除；环境变量 `FEISHU_WEBHOOK_URL`、`FEISHU_SECRET` 优先。
+- 每分钟检查一次：号池连续 `account_empty_minutes`（默认 10）分钟没有正常账号时发红色告警卡片，恢复后发绿色恢复卡片；邮箱剩余额度低于 `mail_quota_percent`（默认 10%）时同样告警与恢复。只在状态翻转时发送。
+- 邮箱额度接口返回 `{"code": 0, "data": {"quota_left", "quota_total", "quota_used"}}`，不走代理、不跟随跳转，结果缓存 30 秒；连接失败的提示不包含地址。号池页显示剩余、已用和比例。
+- 接口：`GET /api/mail-quota?refresh=1`、`GET /api/alerts`、`POST /api/alerts/settings`、`POST /api/alerts/test`（仅管理员）。
+
+## 日志筛选
+
+`GET /api/logs` 支持 `status`、`keyword`（简述、详情全文或日志 ID）、`model`、`key_name`、`account`，文本按包含匹配、忽略大小写。列表去掉进度事件和连接记录、截断长文本（请求内容 240 字），`GET /api/logs/:id` 返回完整记录，前端打开详情时按需加载。
+
+## 生图模型别名
+
+`image_model_aliases` 中的模型名与 `image_model_name` 走同一条生图链路，`/v1/models` 把它们标为图片模型。默认沿用原 Python 版白名单：gpt-image-2、gpt-image-2.5-sunburst、gpt-image-2.5-flare、gpt-image-2.6-sunburst、gpt-image-2.6-flare。
+
+## 从原 Python 版迁移
+
+`chatgpt2api migrate-legacy -config <原 config.json> -data <原 data 目录>` 生成当前目录的 `config.yaml` 并把账号写入数据库，输出迁移与跳过的项目；加 `-dry-run` 只检查。详见 [fork-deployment-192.168.3.3.md](fork-deployment-192.168.3.3.md)。
