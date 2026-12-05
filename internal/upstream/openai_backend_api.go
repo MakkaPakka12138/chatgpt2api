@@ -448,30 +448,12 @@ func (u *OpenAIBackendAPI) UploadWithHook(ctx context.Context, data []byte, widt
 	if uploadURL == "" || fileID == "" {
 		return nil, errors.New("upstream file upload metadata is incomplete")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, bytes.NewReader(data))
-	if err != nil {
+	// 文件已创建、额度已扣，只重试 PUT 这一步：向同一 SAS 地址重复 PUT BlockBlob
+	// 只会覆盖，不会产生新文件。
+	if err := u.putBlob(ctx, uploadURL, data, contentType); err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", contentType)
-	req.Header.Set("x-ms-blob-type", "BlockBlob")
-	req.Header.Set("x-ms-version", "2020-04-08")
-	req.Header.Set("Origin", u.baseURL)
-	req.Header.Set("Referer", u.baseURL+"/")
-	req.Header.Set("User-Agent", upstreamUserAgent)
-	client, err := u.proxy.TLSClient(u.accountProxy, true)
-	if err != nil {
-		return nil, err
-	}
-	uploadResponse, err := client.Do(req)
-	if err != nil {
-		u.reportTransport(true, err)
-		return nil, err
-	}
-	if uploadResponse.StatusCode < 200 || uploadResponse.StatusCode >= 300 {
-		return nil, responseError("image upload", uploadResponse)
-	}
-	uploadResponse.Body.Close()
-	response, err = u.request(ctx, http.MethodPost, "/backend-api/files/"+fileID+"/uploaded", map[string]any{}, nil)
+	response, err = u.requestRetry(ctx, http.MethodPost, "/backend-api/files/"+fileID+"/uploaded", map[string]any{}, nil)
 	if err != nil {
 		if limit := AsUploadLimit(err); limit != nil {
 			return nil, limit
@@ -502,27 +484,7 @@ func (u *OpenAIBackendAPI) Download(ctx context.Context, conversationID string, 
 	if downloadURL == "" {
 		return nil, errors.New("upstream file download URL is missing")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	if req.URL.Scheme+"://"+req.URL.Host == u.baseURL {
-		req.Header.Set("Authorization", "Bearer "+u.accessToken)
-	}
-	req.Header.Set("Referer", u.baseURL+"/library")
-	client, err := u.proxy.TLSClient(u.accountProxy, true)
-	if err != nil {
-		return nil, err
-	}
-	response, err = client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, responseError("image download", response)
-	}
-	return io.ReadAll(response.Body)
+	return u.getBlob(ctx, downloadURL)
 }
 
 func (u *OpenAIBackendAPI) GenerateImage(ctx context.Context, prompt string, model string, images [][]byte) ([]byte, string, error) {
