@@ -16,7 +16,8 @@ import (
 const referenceCleanupMaxAttempts = 3
 
 // ReferenceCleanup 持久化待删除的参考图会话：只有会话涉及的文件已不在上传缓存、
-// 也没有生成请求持有时才删除。网络失败最多尝试 3 次，重启后重新开始处理。
+// 也没有生成请求持有时才删除。网络失败最多尝试 3 次，重启后重新开始处理；
+// 账号异常、禁用或 token 失效时会话已无法删除，任务直接放弃。
 type ReferenceCleanup struct {
 	repo     *repository.Repository
 	accounts *AccountService
@@ -54,13 +55,28 @@ func (c *ReferenceCleanup) deleteConversation(ctx context.Context, email string,
 	if err != nil {
 		return err
 	}
+	if account.Status == repository.StatusAbnormal || account.Status == repository.StatusDisabled {
+		return &cleanupAbandonedError{reason: "account " + account.Status}
+	}
 	err = chatgpt.NewOpenAIBackendAPI(account.AccessToken, c.proxy.AccountProxy(account), c.proxy, c.proxy.config).WithAccountID(account.AccountID).DeleteConversation(ctx, conversationID)
 	var httpErr *chatgpt.UpstreamHTTPError
 	if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
 		return nil
 	}
+	if errors.Is(err, chatgpt.ErrTokenInvalidated) {
+		return &cleanupAbandonedError{reason: "token invalidated", status: http.StatusUnauthorized}
+	}
 	return err
 }
+
+// cleanupAbandonedError 表示该会话已无法再删除（账号异常/禁用或 token 失效），
+// 重试没有意义，任务直接放弃。
+type cleanupAbandonedError struct {
+	reason string
+	status int
+}
+
+func (e *cleanupAbandonedError) Error() string { return e.reason }
 
 // Sweep 处理所有到期且文件不再受保护的任务；同一时间只允许一个清理过程。
 func (c *ReferenceCleanup) Sweep(ctx context.Context) {
@@ -80,7 +96,14 @@ func (c *ReferenceCleanup) Sweep(ctx context.Context) {
 		if c.accounts.References().Protected(job.Email, job.FileIDs) {
 			continue
 		}
-		if err := c.delete(ctx, job.Email, job.ConversationID); err != nil {
+		err := c.delete(ctx, job.Email, job.ConversationID)
+		var abandoned *cleanupAbandonedError
+		if errors.As(err, &abandoned) {
+			c.repo.DeleteReferenceCleanupJob(ctx, job.ID)
+			log.Printf(`{"event":"reference_conversation_cleanup_abandoned","conversation_id":%q,"status":%d,"reason":%q}`, job.ConversationID, abandoned.status, abandoned.reason)
+			continue
+		}
+		if err != nil {
 			job.Attempts++
 			job.NextAttempt = now + float64(30*job.Attempts)
 			c.repo.SaveReferenceCleanupJob(ctx, job)
