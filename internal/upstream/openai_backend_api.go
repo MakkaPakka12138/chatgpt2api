@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
@@ -283,7 +284,21 @@ func (u *OpenAIBackendAPI) startConversationWithMessage(ctx context.Context, mes
 		return "", "", err
 	}
 	defer response.Body.Close()
-	return readConversationSSEWithMessage(response.Body, delta, requireText, created)
+	conversationID, messageID, summary, err := readConversationSSESummary(response.Body, delta, requireText, created)
+	if !requireText {
+		// 生图链路：记录对话流摘要（事件、出现过的作者、上游错误、审核结果），
+		// 用来判断"对话结束了但上游没开始生成"到底是哪一步出的问题。
+		detail := summary.Map()
+		detail["conversation_id"] = conversationID
+		if err != nil {
+			detail["error"] = truncateRunes(err.Error(), 300)
+		}
+		u.note("上游对话流摘要", detail)
+		if err != nil || summary.UpstreamError != "" || summary.Moderation != "" || !summary.respondedBeyondUser() {
+			log.Printf(`{"event":"image_stream_summary","conversation_id":%q,"events":%q,"authors":%q,"upstream_error":%q,"moderation":%q,"error":%t}`, conversationID, fmt.Sprint(summary.Events), fmt.Sprint(summary.Authors), truncateRunes(summary.UpstreamError, 300), summary.Moderation, err != nil)
+		}
+	}
+	return conversationID, messageID, err
 }
 
 // prepareConversation 在发起对话前换取 conduit token。

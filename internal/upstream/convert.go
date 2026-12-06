@@ -125,10 +125,47 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 	if len(createdCallbacks) > 0 {
 		created = createdCallbacks[0]
 	}
+	conversationID, messageID, _, err := readConversationSSESummary(reader, delta, requireText, created)
+	return conversationID, messageID, err
+}
+
+// SSESummary 汇总一次对话流：各类事件数、出现过的消息作者（角色/接收方）、
+// 上游错误和审核结果，用于诊断"对话结束了但上游没开始生成"的情况。
+type SSESummary struct {
+	Events        map[string]int
+	Authors       map[string]int
+	UpstreamError string
+	Moderation    string
+	Text          bool
+}
+
+func (s SSESummary) Map() map[string]any {
+	result := map[string]any{"events": s.Events, "authors": s.Authors, "text": s.Text}
+	if s.UpstreamError != "" {
+		result["upstream_error"] = s.UpstreamError
+	}
+	if s.Moderation != "" {
+		result["moderation"] = s.Moderation
+	}
+	return result
+}
+
+// respondedBeyondUser 表示流里出现过用户以外的消息（助手、工具调用等）。
+func (s SSESummary) respondedBeyondUser() bool {
+	for author := range s.Authors {
+		if !strings.HasPrefix(author, "user") {
+			return true
+		}
+	}
+	return false
+}
+
+func readConversationSSESummary(reader io.Reader, delta func(string) error, requireText bool, created func(string) error) (string, string, SSESummary, error) {
+	summary := SSESummary{Events: map[string]int{}, Authors: map[string]int{}}
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
 	conversationID, current, messageID := "", "", ""
-	eventCounts := map[string]int{}
+	eventCounts := summary.Events
 	channels := map[string]bool{}
 	upstreamError := ""
 	started, createdSent := false, false
@@ -154,6 +191,10 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 			}
 		}
 		eventCounts[eventType]++
+		recordSSEAuthor(event, summary.Authors)
+		if moderation := sseModeration(event); moderation != "" {
+			summary.Moderation = moderation
+		}
 		if value := event["error"]; value != nil {
 			upstreamError = fmt.Sprint(value)
 		} else if value := event["error_code"]; value != nil {
@@ -171,7 +212,7 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 			createdSent = true
 			if created != nil {
 				if err := created(conversationID); err != nil {
-					return conversationID, messageID, err
+					return conversationID, messageID, summary, err
 				}
 			}
 		}
@@ -209,17 +250,62 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 		current = text
 		if next != "" && delta != nil {
 			if err := delta(next); err != nil {
-				return conversationID, messageID, err
+				return conversationID, messageID, summary, err
 			}
 		}
 	}
+	summary.UpstreamError, summary.Text = upstreamError, current != ""
 	if err := scanner.Err(); err != nil {
-		return conversationID, messageID, err
+		return conversationID, messageID, summary, err
+	}
+	// 生图请求不要求助手文字，但上游在流里报错、且没有任何助手/工具消息时，
+	// 这轮不会再有结果：直接返回错误，而不是让调用方去轮询一个空会话。
+	if current == "" && !requireText && upstreamError != "" && !summary.respondedBeyondUser() {
+		return conversationID, messageID, summary, fmt.Errorf("ChatGPT 对话流返回错误：%s（conversation_id=%s, events=%v）", upstreamError, defaultConversationID(conversationID), eventCounts)
 	}
 	if current == "" && requireText {
-		return conversationID, messageID, fmt.Errorf("ChatGPT SSE completed without assistant text: conversation_id=%s, events=%v, assistant_channels=%v, upstream_error=%s", defaultConversationID(conversationID), eventCounts, channels, defaultUpstreamError(upstreamError))
+		return conversationID, messageID, summary, fmt.Errorf("ChatGPT SSE completed without assistant text: conversation_id=%s, events=%v, assistant_channels=%v, upstream_error=%s", defaultConversationID(conversationID), eventCounts, channels, defaultUpstreamError(upstreamError))
 	}
-	return conversationID, messageID, nil
+	return conversationID, messageID, summary, nil
+}
+
+// recordSSEAuthor 统计事件里出现的消息作者，格式为 角色[/作者名][->接收方]。
+func recordSSEAuthor(event map[string]any, authors map[string]int) {
+	candidates := []map[string]any{event}
+	if value, ok := event["v"].(map[string]any); ok {
+		candidates = append(candidates, value)
+	}
+	for _, candidate := range candidates {
+		message, _ := candidate["message"].(map[string]any)
+		author, _ := message["author"].(map[string]any)
+		role, _ := author["role"].(string)
+		if role == "" {
+			continue
+		}
+		key := role
+		if name, _ := author["name"].(string); name != "" {
+			key += "/" + name
+		}
+		if recipient, _ := message["recipient"].(string); recipient != "" && recipient != "all" {
+			key += "->" + recipient
+		}
+		authors[key]++
+	}
+}
+
+// sseModeration 提取审核事件的结论（被拦截时返回 blocked）。
+func sseModeration(event map[string]any) string {
+	response, ok := event["moderation_response"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	if response["blocked"] == true {
+		return "blocked"
+	}
+	if response["flagged"] == true {
+		return "flagged"
+	}
+	return ""
 }
 
 func imageMetadata(data []byte) (int, int, string, error) {

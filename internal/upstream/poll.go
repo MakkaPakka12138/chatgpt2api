@@ -22,6 +22,10 @@ const (
 	pollSnapshotTextLen  = 160
 )
 
+// pollNoResponseLimit：轮询这么久会话里仍只有用户消息（没有任何助手/工具消息）时，
+// 判定上游没有开始生成。正常图生图约 1 分钟出图，助手和工具消息在对话流结束时就已出现。
+var pollNoResponseLimit = 3 * time.Minute
+
 // DiagnosticFunc 接收上游调用的诊断事件（轮询进度、上传重试等），由服务层写入调用日志。
 type DiagnosticFunc func(event string, detail map[string]any)
 
@@ -78,6 +82,10 @@ func (u *OpenAIBackendAPI) PollImagesFor(ctx context.Context, conversationID str
 				}
 				return ids, nil
 			}
+			if !conversationResponded(detail) && time.Since(started) >= pollNoResponseLimit {
+				lastSnapshot = conversationSnapshot(detail)
+				return nil, finish(fmt.Errorf("上游未开始生成：轮询 %d 秒后会话里仍只有用户消息", int(time.Since(started).Seconds())))
+			}
 			snapshot := conversationSnapshot(detail)
 			if signature := snapshotLine(snapshot); signature != lastSignature {
 				lastSignature, lastSnapshot = signature, snapshot
@@ -131,6 +139,17 @@ func (u *OpenAIBackendAPI) pollConversation(ctx context.Context, id string) (map
 	var result map[string]any
 	err = json.NewDecoder(response.Body).Decode(&result)
 	return result, err
+}
+
+// conversationResponded 判断会话里是否出现过用户以外的消息（助手回复、工具调用、图片结果）。
+func conversationResponded(detail map[string]any) bool {
+	for _, message := range conversationMessages(detail) {
+		author, _ := message["author"].(map[string]any)
+		if role, _ := author["role"].(string); role != "" && role != "user" && role != "system" {
+			return true
+		}
+	}
+	return false
 }
 
 func isRateLimited(err error) bool {

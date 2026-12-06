@@ -112,3 +112,53 @@ func TestPollStopsOnTokenInvalidated(t *testing.T) {
 		t.Fatalf("err = %v, calls = %d", err, calls.Load())
 	}
 }
+
+const pollUserOnlyConversation = `{"messages":[{"author":{"role":"user"},"status":"finished_successfully","content":{"content_type":"multimodal_text","parts":["draw"]}}]}`
+
+// 会话里一直只有用户消息：超过 pollNoResponseLimit 即停止，不再轮询到超时或被限流。
+func TestPollStopsWhenUpstreamNeverResponds(t *testing.T) {
+	previous := pollNoResponseLimit
+	pollNoResponseLimit = 200 * time.Millisecond
+	defer func() { pollNoResponseLimit = previous }()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(pollUserOnlyConversation))
+	}))
+	defer server.Close()
+
+	started := time.Now()
+	_, err := newPollClient(server.URL, &diagnosticRecorder{}).PollImagesFor(context.Background(), "conv", 10*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "上游未开始生成") {
+		t.Fatalf("err = %v", err)
+	}
+	if time.Since(started) > 2*time.Second {
+		t.Fatalf("kept polling for %v", time.Since(started))
+	}
+}
+
+// 生图请求：流里有上游错误且没有任何助手/工具消息时返回错误，而不是当作成功。
+func TestImageStreamErrorIsReturned(t *testing.T) {
+	stream := "data: {\"type\":\"input_message\",\"conversation_id\":\"c1\",\"input_message\":{\"author\":{\"role\":\"user\"}}}\n\n" +
+		"data: {\"type\":\"error\",\"conversation_id\":\"c1\",\"error\":\"Too many images in one request\"}\n\n" +
+		"data: [DONE]\n\n"
+	id, _, summary, err := readConversationSSESummary(strings.NewReader(stream), nil, false, nil)
+	if err == nil || !strings.Contains(err.Error(), "Too many images") || id != "c1" {
+		t.Fatalf("id = %q, err = %v", id, err)
+	}
+	if summary.UpstreamError == "" || summary.Events["error"] != 1 {
+		t.Fatalf("summary = %+v", summary)
+	}
+}
+
+// 生图请求：流里出现了工具调用（正常异步生图），即使没有助手文字也不报错，并记录作者。
+func TestImageStreamWithToolCallSucceeds(t *testing.T) {
+	stream := "data: {\"v\":{\"conversation_id\":\"c2\",\"message\":{\"author\":{\"role\":\"assistant\"},\"recipient\":\"t2uay3k.sj1i4kz\",\"status\":\"finished_successfully\",\"content\":{\"content_type\":\"code\",\"text\":\"{}\"}}}}\n\n" +
+		"data: {\"v\":{\"conversation_id\":\"c2\",\"message\":{\"author\":{\"role\":\"tool\",\"name\":\"t2uay3k.sj1i4kz\"},\"status\":\"in_progress\",\"metadata\":{\"image_gen_async\":true},\"content\":{\"content_type\":\"text\",\"parts\":[\"Processing image\"]}}}}\n\n" +
+		"data: [DONE]\n\n"
+	id, _, summary, err := readConversationSSESummary(strings.NewReader(stream), nil, false, nil)
+	if err != nil || id != "c2" {
+		t.Fatalf("id = %q, err = %v", id, err)
+	}
+	if summary.Authors["assistant->t2uay3k.sj1i4kz"] != 1 || summary.Authors["tool/t2uay3k.sj1i4kz"] != 1 {
+		t.Fatalf("authors = %v", summary.Authors)
+	}
+}
