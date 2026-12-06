@@ -150,6 +150,10 @@ func (s SSESummary) Map() map[string]any {
 	return result
 }
 
+// ErrImageToolNotCalled 表示上游在对话流里报错且没有调用生图工具，这轮不会出图。
+// 线上多见"你提交的消息过长"，换个账号重发往往就能正常调用工具，且失败很快（约 20 秒）。
+var ErrImageToolNotCalled = errors.New("ChatGPT 未调用生图工具")
+
 // InvokedTool 表示流里出现过工具调用（助手发给工具的消息或工具返回的消息）。
 // 生图成功的流里一定有 assistant->t2uay3k… 和 tool/t2uay3k…；没有工具调用就不会出图。
 func (s SSESummary) InvokedTool() bool {
@@ -263,7 +267,7 @@ func readConversationSSESummary(reader io.Reader, delta func(string) error, requ
 	// 再有结果：直接返回错误，而不是让调用方去轮询一个空会话。注意上游在成功出图
 	// 的流里也可能带错误（如"消息过长"），所以只有没调用工具时才判失败。
 	if current == "" && !requireText && upstreamError != "" && !summary.InvokedTool() {
-		return conversationID, messageID, summary, fmt.Errorf("ChatGPT 对话流返回错误：%s（conversation_id=%s, events=%v）", upstreamError, defaultConversationID(conversationID), eventCounts)
+		return conversationID, messageID, summary, fmt.Errorf("%w：%s（conversation_id=%s, events=%v）", ErrImageToolNotCalled, upstreamError, defaultConversationID(conversationID), eventCounts)
 	}
 	if current == "" && requireText {
 		return conversationID, messageID, summary, fmt.Errorf("ChatGPT SSE completed without assistant text: conversation_id=%s, events=%v, assistant_channels=%v, upstream_error=%s", defaultConversationID(conversationID), eventCounts, channels, defaultUpstreamError(upstreamError))

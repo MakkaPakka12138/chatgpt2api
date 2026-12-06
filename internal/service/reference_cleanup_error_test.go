@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -57,5 +58,15 @@ func TestReferenceCleanupAbandonsOnTokenInvalidated(t *testing.T) {
 	jobs, _ := env.repo.ReferenceCleanupJobs(ctx)
 	if len(jobs) != 1 || jobs[0].ConversationID != "conv-flaky" || jobs[0].Attempts != 1 {
 		t.Fatalf("jobs = %+v, want only conv-flaky with 1 attempt", jobs)
+	}
+}
+
+func TestImageToolNotCalledDetection(t *testing.T) {
+	wrapped := &ImageError{Err: fmt.Errorf("%w：消息过长", chatgpt.ErrImageToolNotCalled), Status: 502, Code: "upstream_error"}
+	if !imageToolNotCalled(wrapped) || !imageToolNotCalled(fmt.Errorf("x: %w", chatgpt.ErrImageToolNotCalled)) {
+		t.Fatal("no-tool error not detected")
+	}
+	if imageToolNotCalled(&ImageError{Err: errors.New("ChatGPT 生图超时")}) {
+		t.Fatal("timeout misdetected as no-tool")
 	}
 }

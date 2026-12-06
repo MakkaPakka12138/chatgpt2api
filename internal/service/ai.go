@@ -616,11 +616,19 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 		go func(index int) {
 			defer wait.Done()
 			state := &imageAttempt{excluded: map[string]bool{}}
+			noToolRetries := 0
 			for attempt := 0; ; {
 				result, retry, err := s.generateImage(ctx, request, callLog, index, state)
 				if err == nil {
 					results[index] = result
 					return
+				}
+				// 上游没调用生图工具（多为"消息过长"）的失败很快，换号重发通常能成功，
+				// 单独给它几次额外的换号机会，不占用常规的 account_retries。
+				if retry == retryAccount && imageToolNotCalled(err) && noToolRetries < imageNoToolExtraRetries && ctx.Err() == nil {
+					noToolRetries++
+					callLog.Add("更换账号重试", map[string]any{"position": index, "attempt": attempt, "no_tool_retry": noToolRetries, "error": err.Error()})
+					continue
 				}
 				if ctx.Err() != nil || retry == retryNone || retry == retryAccount && attempt >= s.config.Image.AccountRetries {
 					errs <- err
@@ -750,6 +758,17 @@ func newImageError(err error) *ImageError {
 		return &ImageError{Err: err, Status: 400, Type: "invalid_request_error", Code: "content_policy_violation"}
 	}
 	return &ImageError{Err: err, Status: 502, Type: "server_error", Code: "upstream_error"}
+}
+
+// imageNoToolExtraRetries 是"上游未调用生图工具"失败额外的换号次数。
+const imageNoToolExtraRetries = 4
+
+func imageToolNotCalled(err error) bool {
+	var imageErr *ImageError
+	if errors.As(err, &imageErr) {
+		err = imageErr.Err
+	}
+	return errors.Is(err, chatgpt.ErrImageToolNotCalled)
 }
 
 // imageRetryable 判断换账号重试是否有意义：内容违规和上游准备参数被拒绝都与账号无关。
