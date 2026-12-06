@@ -377,9 +377,16 @@ func (u *OpenAIBackendAPI) Conversation(ctx context.Context, id string) (map[str
 	return result, err
 }
 
-// DeleteConversation 调用网页端删除会话接口。
+// DeleteConversation 按网页端的方式删除会话：PATCH /backend-api/conversation/{id}
+// 并把 is_visible 置为 false（Python 版即如此；DELETE /conversation/id/{id} 在线上
+// 一直失败）。会话已不存在时上游返回 404，调用方按已删除处理。
 func (u *OpenAIBackendAPI) DeleteConversation(ctx context.Context, id string) error {
-	response, err := u.request(ctx, http.MethodDelete, "/backend-api/conversation/id/"+id, nil, nil)
+	extra := map[string]string{
+		"Accept":                "*/*",
+		"Referer":               u.baseURL + "/c/" + id,
+		"X-OpenAI-Target-Route": "/backend-api/conversation/{conversation_id}",
+	}
+	response, err := u.request(ctx, http.MethodPatch, "/backend-api/conversation/"+id, map[string]any{"is_visible": false}, extra)
 	if err == nil {
 		response.Body.Close()
 	}

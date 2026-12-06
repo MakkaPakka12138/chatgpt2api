@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -68,5 +69,32 @@ func TestBlobErrorRedactsSignature(t *testing.T) {
 	message := err.Error()
 	if strings.Contains(message, "secret") || !strings.Contains(message, "https://blob.example/files/1/raw") || !strings.Contains(message, "PROTOCOL_ERROR") {
 		t.Fatalf("redacted error = %q", message)
+	}
+}
+
+// 删除会话按网页端方式发 PATCH /backend-api/conversation/{id}，is_visible=false。
+func TestDeleteConversationHidesConversation(t *testing.T) {
+	var method, path, route string
+	var body map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method, path, route = r.Method, r.URL.Path, r.Header.Get("X-OpenAI-Target-Route")
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		_, _ = w.Write([]byte(`{"success":true}`))
+	}))
+	defer server.Close()
+
+	client := NewOpenAIBackendAPI("token", "", prepareProvider{}, &config.Config{})
+	client.baseURL = server.URL
+	if err := client.DeleteConversation(context.Background(), "conv-1"); err != nil {
+		t.Fatalf("DeleteConversation: %v", err)
+	}
+	if method != http.MethodPatch || path != "/backend-api/conversation/conv-1" {
+		t.Fatalf("request = %s %s", method, path)
+	}
+	if route != "/backend-api/conversation/{conversation_id}" {
+		t.Fatalf("target route = %q", route)
+	}
+	if body["is_visible"] != false {
+		t.Fatalf("body = %v", body)
 	}
 }

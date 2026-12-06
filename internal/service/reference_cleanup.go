@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -83,11 +84,38 @@ func (c *ReferenceCleanup) Sweep(ctx context.Context) {
 			job.Attempts++
 			job.NextAttempt = now + float64(30*job.Attempts)
 			c.repo.SaveReferenceCleanupJob(ctx, job)
-			log.Printf(`{"event":"reference_conversation_cleanup_failed","conversation_id":%q,"attempts":%d}`, job.ConversationID, job.Attempts)
+			log.Printf(`{"event":"reference_conversation_cleanup_failed","conversation_id":%q,"attempts":%d,"status":%d,"error":%q}`, job.ConversationID, job.Attempts, cleanupErrorStatus(err), cleanupErrorReason(err))
 			continue
 		}
 		c.repo.DeleteReferenceCleanupJob(ctx, job.ID)
 	}
+}
+
+const cleanupErrorMaxLen = 200
+
+// cleanupErrorStatus 返回上游 HTTP 状态码，未到达 HTTP 层时为 0。
+func cleanupErrorStatus(err error) int {
+	var httpErr *chatgpt.UpstreamHTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode
+	}
+	if errors.Is(err, chatgpt.ErrTokenInvalidated) {
+		return http.StatusUnauthorized
+	}
+	return 0
+}
+
+// cleanupErrorReason 给出截断后的失败原因：上游错误取响应体开头，其余取错误文本。
+func cleanupErrorReason(err error) string {
+	reason := err.Error()
+	var httpErr *chatgpt.UpstreamHTTPError
+	if errors.As(err, &httpErr) {
+		reason = strings.Join(strings.Fields(httpErr.Body), " ")
+	}
+	if runes := []rune(reason); len(runes) > cleanupErrorMaxLen {
+		reason = string(runes[:cleanupErrorMaxLen]) + "..."
+	}
+	return reason
 }
 
 // Run 启动时重置计数（上传缓存已随重启清空），之后每 5 秒检查一次。
