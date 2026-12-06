@@ -460,6 +460,10 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 	} else {
 		client := chatgpt.NewOpenAIBackendAPI(token, s.proxy.AccountProxy(account), s.proxy, s.config).WithAccountID(account.AccountID)
 		client.WithUploader(s.referenceUploader(email, client, session))
+		client.WithDiagnostics(func(event string, detail map[string]any) {
+			detail["position"] = index
+			callLog.Add(event, detail)
+		})
 		defer func() {
 			fileIDs, _ := session.snapshot()
 			s.accounts.References().Release(email, fileIDs)

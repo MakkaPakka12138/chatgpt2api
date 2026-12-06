@@ -58,6 +58,7 @@ type OpenAIBackendAPI struct {
 	version      string
 	uploader     UploadFunc
 	tracer       Tracer
+	diagnostics  DiagnosticFunc
 	accepted     bool
 }
 
@@ -378,8 +379,8 @@ func (u *OpenAIBackendAPI) Conversation(ctx context.Context, id string) (map[str
 }
 
 // DeleteConversation 按网页端的方式删除会话：PATCH /backend-api/conversation/{id}
-// 并把 is_visible 置为 false（Python 版即如此；DELETE /conversation/id/{id} 在线上
-// 一直失败）。会话已不存在时上游返回 404，调用方按已删除处理。
+// 并把 is_visible 置为 false（与 Python 版一致）。会话已不存在时上游返回 404，
+// 调用方按已删除处理。
 func (u *OpenAIBackendAPI) DeleteConversation(ctx context.Context, id string) error {
 	extra := map[string]string{
 		"Accept":                "*/*",
@@ -397,25 +398,6 @@ func (u *OpenAIBackendAPI) PollImages(ctx context.Context, conversationID string
 	time.Sleep(time.Duration(u.options.ImagePollInitialWait * float64(time.Second)))
 	return u.PollImagesFor(ctx, conversationID, time.Duration(u.options.ImagePollTimeoutSeconds)*time.Second)
 }
-func (u *OpenAIBackendAPI) PollImagesFor(ctx context.Context, conversationID string, timeout time.Duration) ([]string, error) {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		ids, err := u.ImageIDs(ctx, conversationID)
-		if err != nil {
-			return nil, err
-		}
-		if len(ids) > 0 {
-			return ids, nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(time.Duration(u.options.ImagePollIntervalSeconds * float64(time.Second))):
-		}
-	}
-	return nil, errors.New("ChatGPT 生图超时")
-}
-
 // ImageIDs 读取会话一次，返回其中已生成的图片 ID。
 func (u *OpenAIBackendAPI) ImageIDs(ctx context.Context, conversationID string) ([]string, error) {
 	detail, err := u.Conversation(ctx, conversationID)
