@@ -482,10 +482,11 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 			policyText.WriteString(value)
 			return nil
 		})
-		if err == nil && policyText.Len() > 0 {
-			// 生成图片后助手也会附带说明文字，只有会话里没有图片时才视为拒绝
-			var ids []string
-			if ids, err = client.ImageIDs(ctx, conversationID); err == nil && len(ids) == 0 {
+		if err == nil && policyText.Len() > 0 && !client.LastStreamSummary().InvokedTool() {
+			// 没调用生图工具却回了文字，多半是拒绝；但查询会话失败（如 429）时不判失败，
+			// 交给后面的轮询。调用了生图工具时不做这一步，直接轮询：之前这里遇到 429
+			// 就判失败换号，白白丢掉正在生成的图。
+			if ids, idsErr := client.ImageIDs(ctx, conversationID); idsErr == nil && len(ids) == 0 {
 				err = &ImageError{Err: errors.New(policyText.String()), Status: 400, Type: "invalid_request_error", Code: "content_policy_violation"}
 			}
 		}

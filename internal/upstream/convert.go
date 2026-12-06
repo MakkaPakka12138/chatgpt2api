@@ -150,10 +150,11 @@ func (s SSESummary) Map() map[string]any {
 	return result
 }
 
-// respondedBeyondUser 表示流里出现过用户以外的消息（助手、工具调用等）。
-func (s SSESummary) respondedBeyondUser() bool {
+// InvokedTool 表示流里出现过工具调用（助手发给工具的消息或工具返回的消息）。
+// 生图成功的流里一定有 assistant->t2uay3k… 和 tool/t2uay3k…；没有工具调用就不会出图。
+func (s SSESummary) InvokedTool() bool {
 	for author := range s.Authors {
-		if !strings.HasPrefix(author, "user") {
+		if strings.HasPrefix(author, "tool") || strings.Contains(author, "->") {
 			return true
 		}
 	}
@@ -258,9 +259,10 @@ func readConversationSSESummary(reader io.Reader, delta func(string) error, requ
 	if err := scanner.Err(); err != nil {
 		return conversationID, messageID, summary, err
 	}
-	// 生图请求不要求助手文字，但上游在流里报错、且没有任何助手/工具消息时，
-	// 这轮不会再有结果：直接返回错误，而不是让调用方去轮询一个空会话。
-	if current == "" && !requireText && upstreamError != "" && !summary.respondedBeyondUser() {
+	// 生图请求不要求助手文字，但上游在流里报错、且没有调用任何工具时，这轮不会
+	// 再有结果：直接返回错误，而不是让调用方去轮询一个空会话。注意上游在成功出图
+	// 的流里也可能带错误（如"消息过长"），所以只有没调用工具时才判失败。
+	if current == "" && !requireText && upstreamError != "" && !summary.InvokedTool() {
 		return conversationID, messageID, summary, fmt.Errorf("ChatGPT 对话流返回错误：%s（conversation_id=%s, events=%v）", upstreamError, defaultConversationID(conversationID), eventCounts)
 	}
 	if current == "" && requireText {

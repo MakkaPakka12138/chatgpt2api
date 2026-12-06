@@ -162,3 +162,26 @@ func TestImageStreamWithToolCallSucceeds(t *testing.T) {
 		t.Fatalf("authors = %v", summary.Authors)
 	}
 }
+
+// 流里有上游错误、助手消息也有，但没调用工具：同样判失败（线上"消息过长"且未出图的情况）。
+func TestImageStreamErrorWithoutToolCallIsReturned(t *testing.T) {
+	stream := "data: {\"v\":{\"conversation_id\":\"c3\",\"message\":{\"author\":{\"role\":\"system\"},\"content\":{\"content_type\":\"text\",\"parts\":[\"\"]}}}}\n\n" +
+		"data: {\"v\":{\"conversation_id\":\"c3\",\"message\":{\"author\":{\"role\":\"assistant\"},\"status\":\"in_progress\",\"content\":{\"content_type\":\"text\",\"parts\":[\"\"]}}}}\n\n" +
+		"data: {\"type\":\"error\",\"conversation_id\":\"c3\",\"error\":\"你提交的消息过长，请编辑后重新发送。\"}\n\n" +
+		"data: [DONE]\n\n"
+	_, _, summary, err := readConversationSSESummary(strings.NewReader(stream), nil, false, nil)
+	if err == nil || !strings.Contains(err.Error(), "消息过长") || summary.InvokedTool() {
+		t.Fatalf("err = %v, authors = %v", err, summary.Authors)
+	}
+}
+
+// 成功出图的流里也可能带"消息过长"：调用了工具就不能判失败。
+func TestImageStreamErrorWithToolCallIsTolerated(t *testing.T) {
+	stream := "data: {\"v\":{\"conversation_id\":\"c4\",\"message\":{\"author\":{\"role\":\"assistant\"},\"recipient\":\"t2uay3k.sj1i4kz\",\"content\":{\"content_type\":\"code\",\"text\":\"{}\"}}}}\n\n" +
+		"data: {\"type\":\"error\",\"conversation_id\":\"c4\",\"error\":\"你提交的消息过长，请编辑后重新发送。\"}\n\n" +
+		"data: [DONE]\n\n"
+	_, _, summary, err := readConversationSSESummary(strings.NewReader(stream), nil, false, nil)
+	if err != nil || !summary.InvokedTool() || summary.UpstreamError == "" {
+		t.Fatalf("err = %v, summary = %+v", err, summary)
+	}
+}

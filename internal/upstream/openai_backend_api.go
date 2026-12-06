@@ -60,6 +60,7 @@ type OpenAIBackendAPI struct {
 	uploader     UploadFunc
 	tracer       Tracer
 	diagnostics  DiagnosticFunc
+	lastStream   SSESummary
 	accepted     bool
 }
 
@@ -91,6 +92,11 @@ type Limits struct {
 	UploadResetAt   *string
 	// Items 是上游返回的全部额度项（对话、生图、上传等）
 	Items []map[string]any
+}
+
+// LastStreamSummary 返回最近一次对话流的摘要。
+func (u *OpenAIBackendAPI) LastStreamSummary() SSESummary {
+	return u.lastStream
 }
 
 // WithUploader 使用服务层提供的上传实现（缓存、额度预占）。
@@ -250,6 +256,7 @@ func (u *OpenAIBackendAPI) startConversation(ctx context.Context, messages []map
 // callers address that message without fetching the conversation again.
 func (u *OpenAIBackendAPI) startConversationWithMessage(ctx context.Context, messages []map[string]any, model string, effort string, hints []string, search bool, requireText bool, delta func(string) error, created func(string) error) (string, string, error) {
 	u.accepted = false
+	u.lastStream = SSESummary{}
 	if err := u.bootstrap(ctx); err != nil {
 		return "", "", err
 	}
@@ -285,6 +292,7 @@ func (u *OpenAIBackendAPI) startConversationWithMessage(ctx context.Context, mes
 	}
 	defer response.Body.Close()
 	conversationID, messageID, summary, err := readConversationSSESummary(response.Body, delta, requireText, created)
+	u.lastStream = summary
 	if !requireText {
 		// 生图链路：记录对话流摘要（事件、出现过的作者、上游错误、审核结果），
 		// 用来判断"对话结束了但上游没开始生成"到底是哪一步出的问题。
@@ -294,7 +302,7 @@ func (u *OpenAIBackendAPI) startConversationWithMessage(ctx context.Context, mes
 			detail["error"] = truncateRunes(err.Error(), 300)
 		}
 		u.note("上游对话流摘要", detail)
-		if err != nil || summary.UpstreamError != "" || summary.Moderation != "" || !summary.respondedBeyondUser() {
+		if err != nil || summary.UpstreamError != "" || summary.Moderation != "" || !summary.InvokedTool() {
 			log.Printf(`{"event":"image_stream_summary","conversation_id":%q,"events":%q,"authors":%q,"upstream_error":%q,"moderation":%q,"error":%t}`, conversationID, fmt.Sprint(summary.Events), fmt.Sprint(summary.Authors), truncateRunes(summary.UpstreamError, 300), summary.Moderation, err != nil)
 		}
 	}
