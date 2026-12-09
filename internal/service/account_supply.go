@@ -134,7 +134,13 @@ func (s *AccountSupplyService) request(ctx context.Context, settings config.Regi
 	var body io.Reader
 	target := order.BaseURL + "/api/integration/registrations/" + order.RequestID
 	if method == http.MethodPost {
-		data, _ := json.Marshal(map[string]any{"request_id": order.RequestID, "want_refresh_token": settings.WantRefreshToken})
+		payload := map[string]any{
+			"request_id":         order.RequestID,
+			"want_refresh_token": settings.WantRefreshToken,
+			// 让注册服务直接按本次补号来源选邮箱：按需→outlook，巡检→icloud
+			"mailbox_type": mailboxTypeForTrigger(order.Trigger),
+		}
+		data, _ := json.Marshal(payload)
 		body, target = bytes.NewReader(data), order.BaseURL+"/api/integration/registrations"
 	}
 	request, err := http.NewRequestWithContext(ctx, method, target, body)
@@ -251,6 +257,28 @@ func (s *AccountSupplyService) reconcile(ctx context.Context, settings config.Re
 	return nil
 }
 
+// mailboxTypeForTrigger 决定本次补号让注册服务用哪种邮箱：
+// 按需补号（demand）用 outlook，巡检补号（patrol）用 icloud。
+func mailboxTypeForTrigger(trigger string) string {
+	if trigger == "patrol" {
+		return "icloud"
+	}
+	return "outlook"
+}
+
+// orderTrigger 判断第 position 个订单填的是哪块缺口：
+// 先满足巡检缺口（最低可用账号数/储备额度），超出部分才算按需补号；
+// 只跑对话补号（TextEnabled）的订单按巡检补号处理。
+func orderTrigger(position int, settings config.RegistrationSettings, textRequired, patrolRequired int) string {
+	if settings.TextEnabled && textRequired > position {
+		return "patrol"
+	}
+	if position < patrolRequired {
+		return "patrol"
+	}
+	return "demand"
+}
+
 func (s *AccountSupplyService) tick(ctx context.Context) error {
 	settings := s.config.Registration.Normalized()
 	demand := s.demand()
@@ -336,8 +364,10 @@ func (s *AccountSupplyService) tick(ctx context.Context) error {
 	if settings.Enabled && settings.BaseURL != "" && settings.APIKey != "" && !backingOff {
 		for index := range min(deficit, max(0, concurrency-pending)) {
 			// 每个新订单按缺口归属决定入池验证要求：图片缺口内要求生图额度，对话缺口内要求对话额度
+			position := pending + index
 			order := repository.RegistrationOrder{RequestID: strings.ReplaceAll(uuid.NewString(), "-", ""), BaseURL: settings.BaseURL, Status: orderSubmitting, CreatedAt: float64(now.Unix()), UpdatedAt: float64(now.Unix()),
-				RequireImage: imageRequired > pending+index, RequireText: settings.TextEnabled && textRequired > pending+index}
+				RequireImage: imageRequired > position, RequireText: settings.TextEnabled && textRequired > position,
+				Trigger: orderTrigger(position, settings, textRequired, patrolRequired)}
 			if err := s.repo.SaveRegistrationOrder(ctx, order); err != nil {
 				return err
 			}

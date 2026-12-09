@@ -49,6 +49,9 @@ type RegistrationOrder struct {
 	// 入池验证要求：生图额度、对话额度（对话补号产生的订单）；两者都为 false 的旧记录按需要生图额度处理
 	RequireImage bool `gorm:"not null;default:false" json:"require_image"`
 	RequireText  bool `gorm:"not null;default:false" json:"require_text"`
+	// Trigger 记录这个订单来自哪类补号：demand=按需补号，patrol=巡检补号。
+	// 提交注册时据此选择邮箱类型（按需用 outlook，巡检验用 icloud）。
+	Trigger string `gorm:"size:16;not null;default:''" json:"trigger,omitempty"`
 }
 
 func (RegistrationOrder) TableName() string { return "registration_orders" }
