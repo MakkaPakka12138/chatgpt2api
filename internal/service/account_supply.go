@@ -239,6 +239,11 @@ func (s *AccountSupplyService) reconcile(ctx context.Context, settings config.Re
 			s.finish(order, "")
 			return nil
 		}
+		// 新账号已被隔离就不可能再通过验证，直接结束订单，不再每轮重复刷新、重复隔离
+		if err == nil && account.QuarantinedAt != nil {
+			s.finish(order, "新账号入池验证时已失效，已移入异常列表")
+			return nil
+		}
 		if err == nil && (account.Status != repository.StatusNormal || order.RequireText && !textReady) {
 			s.accounts.Refresh(ctx, []string{account.AccessToken})
 		}

@@ -195,8 +195,15 @@ func (s *AccountService) RecoverAbnormal(ctx context.Context, tokens []string) (
 			err = errors.New("账号仍不可用，已保留在异常列表")
 		}
 		message := redactDiagnostic(err.Error(), 500, account.AccessToken)
-		s.repo.UpdateAccount(ctx, email, map[string]any{"last_error": message})
-		s.repo.QuarantineAccount(ctx, email, "recover_abnormal_account_failed", message, time.Now().UTC().Format(time.RFC3339))
+		// 验证前为了重新校验清掉了隔离标记；验证失败时放回原隔离时间，保留首次异常时间
+		quarantinedAt := time.Now().UTC().Format(time.RFC3339)
+		if account.QuarantinedAt != nil {
+			quarantinedAt = *account.QuarantinedAt
+		}
+		s.repo.UpdateAccount(ctx, email, map[string]any{
+			"last_error": message, "status": repository.StatusAbnormal, "quota": 0, "image_inflight": 0,
+			"quarantined_at": quarantinedAt, "quarantine_event": "recover_abnormal_account_failed", "quarantine_reason": message,
+		})
 		failures = append(failures, map[string]string{"token": tokenID(token), "error": message})
 	}
 	return restored, failures, nil

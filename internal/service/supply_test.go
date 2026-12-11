@@ -220,3 +220,22 @@ func TestImageCapacitySnapshot(t *testing.T) {
 		t.Fatalf("capacity = %+v", capacity)
 	}
 }
+
+func TestAccountSupplyFinishesQuarantinedRegistration(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"request_id": "req-1", "status": "done", "account": map[string]any{"access_token": testToken("new@example.com")}})
+	}))
+	defer server.Close()
+	env, _, supply := newTaskEnv(t)
+	ctx := context.Background()
+	requestID := "req-1"
+	env.add(t, "new@example.com", repository.Account{RegistrationRequestID: &requestID})
+	env.repo.QuarantineAccount(ctx, "new@example.com", "remote_info", "invalid", "2026-12-01T00:00:00Z")
+	order := repository.RegistrationOrder{RequestID: requestID, BaseURL: server.URL, Status: orderValidating, CreatedAt: float64(time.Now().Unix()), RequireImage: true}
+	if err := supply.reconcile(ctx, config.Registration{}.Normalized(), &order); err != nil {
+		t.Fatal(err)
+	}
+	if order.Status != orderFailed || !strings.Contains(order.Error, "已失效") {
+		t.Fatalf("quarantined registration should finish at once: %s %s", order.Status, order.Error)
+	}
+}

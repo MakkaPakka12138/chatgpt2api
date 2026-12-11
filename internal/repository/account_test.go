@@ -116,6 +116,13 @@ func TestQuarantineKeepsCredentialsOutOfPool(t *testing.T) {
 	if moved, err := repo.QuarantineAccount(ctx, email, "test", "reason", "2026-12-01T00:00:00Z"); err != nil || !moved {
 		t.Fatalf("quarantine: %v %v", moved, err)
 	}
+	// 重复隔离不算新移入，也不覆盖首次隔离时间与来源
+	if moved, err := repo.QuarantineAccount(ctx, email, "again", "later", "2026-12-02T00:00:00Z"); err != nil || moved {
+		t.Fatalf("repeat quarantine: %v %v", moved, err)
+	}
+	if account, _ := repo.AccountByEmail(ctx, email); *account.QuarantinedAt != "2026-12-01T00:00:00Z" || *account.QuarantineEvent != "test" {
+		t.Fatalf("first quarantine overwritten: %s %s", *account.QuarantinedAt, *account.QuarantineEvent)
+	}
 	if items, _ := repo.Accounts(ctx); len(items) != 0 {
 		t.Fatalf("quarantined account still in pool: %d", len(items))
 	}

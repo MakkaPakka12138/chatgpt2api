@@ -114,13 +114,19 @@ func (r *Repository) AbnormalAccounts(ctx context.Context) ([]Account, error) {
 	return items, err
 }
 
-// QuarantineAccount 把账号移出调度池，保留凭据与原有资料。
+// QuarantineAccount 把账号移出调度池，保留凭据与原有资料。只有本次真正移入隔离才返回 true；
+// 已在隔离中的账号保留首次隔离的时间、来源与原因，避免重复验证把首次异常时间覆盖掉。
 func (r *Repository) QuarantineAccount(ctx context.Context, email string, event string, reason string, now string) (bool, error) {
-	result := r.db.WithContext(ctx).Model(&Account{}).Where("email = ?", email).Updates(map[string]any{
+	result := r.db.WithContext(ctx).Model(&Account{}).Where("email = ? AND quarantined_at IS NULL", email).Updates(map[string]any{
 		"status": StatusAbnormal, "quota": 0, "image_inflight": 0,
 		"quarantined_at": now, "quarantine_event": event, "quarantine_reason": reason,
 	})
-	return result.RowsAffected > 0, result.Error
+	if result.Error != nil || result.RowsAffected > 0 {
+		return result.RowsAffected > 0, result.Error
+	}
+	return false, r.db.WithContext(ctx).Model(&Account{}).Where("email = ?", email).Updates(map[string]any{
+		"status": StatusAbnormal, "quota": 0, "image_inflight": 0,
+	}).Error
 }
 
 // ClearQuarantine 把隔离账号放回号池；调用方负责状态，验证通过前保持异常。

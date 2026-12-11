@@ -234,7 +234,14 @@ func TestRemoveInvalidQuarantinesInsteadOfDeleting(t *testing.T) {
 	env.config.Account.AutoRemoveInvalid = true
 	ctx := context.Background()
 	env.add(t, "a@example.com", repository.Account{RefreshToken: "refresh"})
+	logs := NewLogService(env.repo)
+	env.accounts.SetLogs(logs)
 	env.accounts.RemoveInvalid(ctx, testToken("a@example.com"), "test", "Bearer secret-token failed")
+	// 已隔离账号再次失效只保留一条“移入隔离”日志
+	env.accounts.RemoveInvalid(ctx, testToken("a@example.com"), "again", "failed again")
+	if _, total, _ := env.repo.Logs(ctx, repository.LogFilter{}, 1, 10); total != 1 {
+		t.Fatalf("quarantine logs = %d, want 1", total)
+	}
 	items, err := env.accounts.AbnormalAccounts(ctx)
 	if err != nil || len(items) != 1 {
 		t.Fatalf("abnormal accounts = %v, %v", items, err)
