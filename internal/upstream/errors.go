@@ -16,6 +16,29 @@ import (
 // ErrTokenInvalidated 表示上游返回 401，访问令牌已失效。
 var ErrTokenInvalidated = errors.New("token invalidated")
 
+// TokenInvalidatedError 保留 401 时上游返回的原文，便于区分封号、授权撤销等原因；
+// errors.Is(err, ErrTokenInvalidated) 仍然成立。
+type TokenInvalidatedError struct {
+	Context string
+	Body    string
+}
+
+func (e *TokenInvalidatedError) Error() string {
+	if e.Body == "" {
+		return fmt.Sprintf("%s: %s: HTTP 401", ErrTokenInvalidated, e.Context)
+	}
+	return fmt.Sprintf("%s: %s: HTTP 401: %s", ErrTokenInvalidated, e.Context, e.Body)
+}
+
+func (e *TokenInvalidatedError) Unwrap() error { return ErrTokenInvalidated }
+
+// tokenInvalidatedError 读取 401 响应原文（最多 2 KB）后关闭响应体。
+func tokenInvalidatedError(context string, response *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(response.Body, 2048))
+	response.Body.Close()
+	return &TokenInvalidatedError{Context: strings.Split(context, "?")[0], Body: strings.TrimSpace(string(body))}
+}
+
 type UpstreamHTTPError struct {
 	Context    string
 	StatusCode int

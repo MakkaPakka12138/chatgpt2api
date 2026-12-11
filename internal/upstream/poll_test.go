@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -104,12 +105,17 @@ func TestPollStopsOnTokenInvalidated(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		w.WriteHeader(http.StatusUnauthorized)
+		w.Write([]byte(`{"error":{"code":"token_revoked"}}`))
 	}))
 	defer server.Close()
 
 	_, err := newPollClient(server.URL, &diagnosticRecorder{}).PollImagesFor(context.Background(), "conv", 5*time.Second)
-	if err != ErrTokenInvalidated || calls.Load() != 1 {
+	if !errors.Is(err, ErrTokenInvalidated) || calls.Load() != 1 {
 		t.Fatalf("err = %v, calls = %d", err, calls.Load())
+	}
+	// 失效错误保留上游原文，便于区分封号与授权撤销
+	if !strings.Contains(err.Error(), "token_revoked") {
+		t.Fatalf("upstream body lost: %v", err)
 	}
 }
 

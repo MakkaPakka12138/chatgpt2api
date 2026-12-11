@@ -682,8 +682,7 @@ func (u *OpenAIBackendAPI) requestBody(ctx context.Context, method string, path 
 	finish(response.StatusCode, nil)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		if response.StatusCode == http.StatusUnauthorized {
-			response.Body.Close()
-			return nil, ErrTokenInvalidated
+			return nil, tokenInvalidatedError(path, response)
 		}
 		return nil, responseError(path, response)
 	}
