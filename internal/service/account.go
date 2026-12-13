@@ -257,6 +257,10 @@ func (s *AccountService) TextTokenForModel(ctx context.Context, excluded map[str
 	now := time.Now()
 	var unknown *repository.Account
 	for index := range candidates {
+		// 入池静置期内的新号不接对话；都在静置时返回无可用账号，请求会等待
+		if s.accountWarming(candidates[index], now) {
+			continue
+		}
 		switch TextQuotaState(candidates[index], now) {
 		case TextQuotaReady:
 			return s.refreshToken(ctx, candidates[index], false)
@@ -543,7 +547,7 @@ func (s *AccountService) ImageToken(ctx context.Context, selection ImageSelectio
 			continue
 		}
 		now := time.Now()
-		if account.Status == repository.StatusNormal && account.Quota > 0 && !imageBlocked(account, now) && (account.IsCodex || slices.Contains(selection.Routes, "web")) && (len(selection.Plans) == 0 || slices.Contains(selection.Plans, account.Type)) {
+		if account.Status == repository.StatusNormal && account.Quota > 0 && !imageBlocked(account, now) && !s.accountWarming(account, now) && (account.IsCodex || slices.Contains(selection.Routes, "web")) && (len(selection.Plans) == 0 || slices.Contains(selection.Plans, account.Type)) {
 			if lastResort {
 				return ImageGrant{Token: account.AccessToken, Email: email, LastResort: true}, nil
 			}
@@ -560,7 +564,7 @@ func (s *AccountService) ImageToken(ctx context.Context, selection ImageSelectio
 	if candidates, err := s.repo.ImageCandidates(ctx, selection.Routes, selection.Plans, sortedEmails(attempted), false); err == nil {
 		now := time.Now()
 		for _, candidate := range candidates {
-			if !imageBlocked(candidate, now) && s.canUploadReferences(candidate, selection, now) {
+			if !imageBlocked(candidate, now) && !s.accountWarming(candidate, now) && s.canUploadReferences(candidate, selection, now) {
 				return ImageGrant{}, selectionExhausted(attempts)
 			}
 		}
@@ -579,8 +583,8 @@ func (s *AccountService) claimImageAccount(ctx context.Context, selection ImageS
 		now := time.Now()
 		ready, lastResort := []repository.Account{}, []repository.Account{}
 		for _, candidate := range candidates {
-			// 生图被上游限流的账号即使缓存了参考图也不再派单，暂停期过后自动恢复
-			if imageBlocked(candidate, now) {
+			// 生图被上游限流的账号即使缓存了参考图也不再派单，暂停期过后自动恢复；入池静置期内的新号也不派单
+			if imageBlocked(candidate, now) || s.accountWarming(candidate, now) {
 				continue
 			}
 			if s.canUploadReferences(candidate, selection, now) {
@@ -787,8 +791,8 @@ func (s *AccountService) ImageCapacitySnapshot(ctx context.Context, routes []str
 	selection := ImageSelection{Routes: routes, Plans: plans, Digests: digests}
 	result := ImageCapacity{}
 	for _, account := range candidates {
-		// 生图限流中的账号不算可用容量，按需补号据此补足缺口
-		if imageBlocked(account, now) {
+		// 生图限流中、入池静置期内的账号不算当前可用容量，派单据此等待
+		if imageBlocked(account, now) || s.accountWarming(account, now) {
 			continue
 		}
 		if requireUpload && len(digests) == 0 && needsWebUpload(account, routes) {

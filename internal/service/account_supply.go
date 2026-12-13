@@ -423,7 +423,8 @@ func (s *AccountSupplyService) tick(ctx context.Context) error {
 	textWaiters := s.textWaiting()
 	textDemandRequired := 0
 	if textWaiters > 0 {
-		textDemandRequired = int(math.Ceil(float64(textWaiters) / float64(settings.TextAccountCapacity)))
+		// 静置期内的新号很快就能接对话，不再为它们重复建号
+		textDemandRequired = max(0, int(math.Ceil(float64(textWaiters)/float64(settings.TextAccountCapacity)))-textPool.WarmingAccounts)
 	}
 	textRequired := max(textPatrolRequired, textDemandRequired)
 	required := imageRequired
@@ -447,6 +448,7 @@ func (s *AccountSupplyService) tick(ctx context.Context) error {
 		"min_text_accounts": settings.MinTextAccounts, "min_text_quota": settings.MinTextQuota,
 		"text_waiters": textWaiters, "text_demand_required": textDemandRequired, "demand_shortfall_images": shortfallImages,
 		"account_upload_capacity": settings.AccountUploadCapacity, "next_order_at": unixOrZero(s.nextOrderAt),
+		"new_account_warmup_min_seconds": settings.NewAccountWarmupMinSeconds, "new_account_warmup_max_seconds": settings.NewAccountWarmupMaxSeconds, "warming_text_accounts": textPool.WarmingAccounts,
 		"ready_text_accounts": textPool.ReadyAccounts, "unknown_text_accounts": textPool.UnknownAccounts, "remaining_text_quota": textPool.RemainingTotal,
 		"ready_accounts": pool.ReadyAccounts, "remaining_images": pool.RemainingTotal, "pending_images": demand.PendingImages, "registration_inflight": pending, "needed_accounts": deficit, "target_concurrency": concurrency, "updated_at": float64(now.Unix())}
 	s.mu.Unlock()

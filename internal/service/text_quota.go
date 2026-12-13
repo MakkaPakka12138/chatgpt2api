@@ -112,6 +112,8 @@ type TextCapacity struct {
 	ExhaustedAccounts int `json:"exhausted_accounts"`
 	KnownAccounts     int `json:"known_accounts"`
 	RemainingTotal    int `json:"remaining_total"`
+	// WarmingAccounts 是入池静置期内、额度可用或未知的新账号：静置结束即可接对话
+	WarmingAccounts int `json:"warming_accounts"`
 }
 
 func (s *AccountService) TextCapacitySnapshot(ctx context.Context) (TextCapacity, error) {
@@ -121,6 +123,9 @@ func (s *AccountService) TextCapacitySnapshot(ctx context.Context) (TextCapacity
 	}
 	now, result := time.Now(), TextCapacity{}
 	for _, item := range items {
+		if state := TextQuotaState(item, now); (state == TextQuotaReady || state == TextQuotaUnknown) && s.accountWarming(item, now) {
+			result.WarmingAccounts++
+		}
 		switch TextQuotaState(item, now) {
 		case TextQuotaReady:
 			result.ReadyAccounts++

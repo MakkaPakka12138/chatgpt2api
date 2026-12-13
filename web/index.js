@@ -1990,6 +1990,8 @@ Alpine.data("settings", () => ({
     { key: "registration_seconds", label: "预计注册耗时", desc: "参与注册并发估算（1–900）。", unit: "秒" },
     { key: "order_interval_min_seconds", label: "建号间隔下限", desc: "一次只建一个号，相邻两次建号之间随机等待，取下限与上限之间的值（0–3600）。", unit: "秒" },
     { key: "order_interval_max_seconds", label: "建号间隔上限", desc: "随机等待的上限；小于下限时按下限（0–3600）。", unit: "秒" },
+    { key: "new_account_warmup_min_seconds", label: "新号静置下限", desc: "托管注册的新号入池后先静置再派单，每个号在下限与上限之间随机取一个固定时长（0–7200）。", unit: "秒" },
+    { key: "new_account_warmup_max_seconds", label: "新号静置上限", desc: "静置时长上限；设为 0 关闭静置期，下限大于上限时按上限（0–7200）。", unit: "秒" },
     { key: "success_rate_percent", label: "预计注册成功率", desc: "参与注册并发估算（1–100）。", unit: "%" },
     { key: "warmup_seconds", label: "储备补齐目标时间", desc: "希望在多长时间内补齐缺口（30–3600）。", unit: "秒" },
     { key: "account_wait_seconds", label: "任务等待资源上限", desc: "排队任务等不到账号超过该时间即失败（30–7200）。", unit: "秒" },
