@@ -448,7 +448,7 @@ func (s *AccountService) ImageToken(ctx context.Context, selection ImageSelectio
 			continue
 		}
 		now := time.Now()
-		if account.Status == repository.StatusNormal && account.Quota > 0 && (account.IsCodex || slices.Contains(selection.Routes, "web")) && (len(selection.Plans) == 0 || slices.Contains(selection.Plans, account.Type)) && (lastResort || s.canUploadReferences(account, selection, now)) {
+		if account.Status == repository.StatusNormal && account.Quota > 0 && !imageBlocked(account, now) && (account.IsCodex || slices.Contains(selection.Routes, "web")) && (len(selection.Plans) == 0 || slices.Contains(selection.Plans, account.Type)) && (lastResort || s.canUploadReferences(account, selection, now)) {
 			return ImageGrant{Token: account.AccessToken, Email: email, LastResort: lastResort}, nil
 		}
 		s.releaseImageAccount(ctx, selected)
@@ -459,7 +459,7 @@ func (s *AccountService) ImageToken(ctx context.Context, selection ImageSelectio
 	if candidates, err := s.repo.ImageCandidates(ctx, selection.Routes, selection.Plans, sortedEmails(attempted), false); err == nil {
 		now := time.Now()
 		for _, candidate := range candidates {
-			if s.canUploadReferences(candidate, selection, now) {
+			if !imageBlocked(candidate, now) && s.canUploadReferences(candidate, selection, now) {
 				return ImageGrant{}, selectionExhausted(attempts)
 			}
 		}
@@ -478,6 +478,10 @@ func (s *AccountService) claimImageAccount(ctx context.Context, selection ImageS
 		now := time.Now()
 		ready, lastResort := []repository.Account{}, []repository.Account{}
 		for _, candidate := range candidates {
+			// 生图被上游限流的账号即使缓存了参考图也不再派单，暂停期过后自动恢复
+			if imageBlocked(candidate, now) {
+				continue
+			}
 			if s.canUploadReferences(candidate, selection, now) {
 				ready = append(ready, candidate)
 			} else if s.canAttemptLastResort(candidate, selection, now) {
@@ -682,6 +686,10 @@ func (s *AccountService) ImageCapacitySnapshot(ctx context.Context, routes []str
 	selection := ImageSelection{Routes: routes, Plans: plans, Digests: digests}
 	result := ImageCapacity{}
 	for _, account := range candidates {
+		// 生图限流中的账号不算可用容量，按需补号据此补足缺口
+		if imageBlocked(account, now) {
+			continue
+		}
 		if requireUpload && len(digests) == 0 && needsWebUpload(account, routes) {
 			if _, blocked := uploadBlocked(account, now); blocked {
 				continue

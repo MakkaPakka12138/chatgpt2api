@@ -49,6 +49,9 @@ type Account struct {
 	TextUsageAtRefresh int     `gorm:"not null;default:0"`
 	TextBlockedUntil   *string `gorm:"size:64"`
 	TextLastError      *string `gorm:"type:text"`
+	// 生图对话被上游限流（/f/conversation 返回 429，如每小时消息上限）时暂停该账号的生图调度
+	ImageBlockedUntil *string `gorm:"size:64"`
+	ImageLastError    *string `gorm:"type:text"`
 }
 
 func (Account) TableName() string { return "accounts" }

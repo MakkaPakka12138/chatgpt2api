@@ -510,6 +510,15 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 			recovered.ConversationID, recovered.AccountEmail = conversationID, email
 			return ImageResult{}, retry, recovered
 		}
+		// 生图对话被上游限流（如每小时消息上限）：暂停该账号的生图调度并在本次请求里排除，
+		// 换其他账号重试。否则选号会因参考图缓存一直优先选中这个号，反复撞 429。
+		if httpErr, limited := imageConversationRateLimited(err); limited && !codex {
+			wait := s.accounts.MarkImageLimited(ctx, token, err.Error(), time.Duration(httpErr.RetryAfter)*time.Second)
+			state.excluded[email] = true
+			callLog.Add("生图被上游限流，更换账号", map[string]any{"account_email": email, "position": index, "pause_seconds": int(wait.Seconds())})
+			imageErr := &ImageError{Err: err, Status: http.StatusTooManyRequests, Type: "rate_limit_error", Code: "account_rate_limited", ConversationID: conversationID, AccountEmail: email}
+			return ImageResult{}, retryAccount, imageErr
+		}
 		imageErr := newImageError(err)
 		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
 		retry := retryNone

@@ -50,8 +50,10 @@ type RegistrationOrder struct {
 	RequireImage bool `gorm:"not null;default:false" json:"require_image"`
 	RequireText  bool `gorm:"not null;default:false" json:"require_text"`
 	// Trigger 记录这个订单来自哪类补号：demand=按需补号，patrol=巡检补号。
-	// 提交注册时据此选择邮箱类型（按需用 outlook，巡检验用 icloud）。
+	// 邮箱类型见 MailboxType。
 	Trigger string `gorm:"size:16;not null;default:''" json:"trigger,omitempty"`
+	// MailboxType 是创建订单时定下的注册邮箱类型（icloud/outlook）；旧记录为空时按 Trigger 推断。
+	MailboxType string `gorm:"size:16;not null;default:''" json:"mailbox_type,omitempty"`
 }
 
 func (RegistrationOrder) TableName() string { return "registration_orders" }

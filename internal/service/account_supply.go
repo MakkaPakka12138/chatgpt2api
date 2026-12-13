@@ -137,8 +137,8 @@ func (s *AccountSupplyService) request(ctx context.Context, settings config.Regi
 		payload := map[string]any{
 			"request_id":         order.RequestID,
 			"want_refresh_token": settings.WantRefreshToken,
-			// 让注册服务直接按本次补号来源选邮箱：按需→outlook，巡检→icloud
-			"mailbox_type": mailboxTypeForTrigger(order.Trigger),
+			// 邮箱类型在创建订单时定下：一批补号里第一个用 icloud，其余用 outlook
+			"mailbox_type": orderMailboxType(order),
 		}
 		data, _ := json.Marshal(payload)
 		body, target = bytes.NewReader(data), order.BaseURL+"/api/integration/registrations"
@@ -262,10 +262,22 @@ func (s *AccountSupplyService) reconcile(ctx context.Context, settings config.Re
 	return nil
 }
 
-// mailboxTypeForTrigger 决定本次补号让注册服务用哪种邮箱：
-// 按需补号（demand）用 outlook，巡检补号（patrol）用 icloud。
-func mailboxTypeForTrigger(trigger string) string {
-	if trigger == "patrol" {
+// mailboxTypeForPosition 决定新订单用哪种邮箱：没有其他注册在进行时的第一个订单用 icloud，
+// 同批其余订单及已有注册进行中时新增的订单用 outlook。
+func mailboxTypeForPosition(position int) string {
+	if position == 0 {
+		return "icloud"
+	}
+	return "outlook"
+}
+
+// orderMailboxType 返回订单的邮箱类型；升级前创建的旧订单没有记录时按补号来源推断：
+// 巡检补号用 icloud，按需补号用 outlook。
+func orderMailboxType(order repository.RegistrationOrder) string {
+	if order.MailboxType != "" {
+		return order.MailboxType
+	}
+	if order.Trigger == "patrol" {
 		return "icloud"
 	}
 	return "outlook"
@@ -372,7 +384,7 @@ func (s *AccountSupplyService) tick(ctx context.Context) error {
 			position := pending + index
 			order := repository.RegistrationOrder{RequestID: strings.ReplaceAll(uuid.NewString(), "-", ""), BaseURL: settings.BaseURL, Status: orderSubmitting, CreatedAt: float64(now.Unix()), UpdatedAt: float64(now.Unix()),
 				RequireImage: imageRequired > position, RequireText: settings.TextEnabled && textRequired > position,
-				Trigger: orderTrigger(position, settings, textRequired, patrolRequired)}
+				Trigger: orderTrigger(position, settings, textRequired, patrolRequired), MailboxType: mailboxTypeForPosition(position)}
 			if err := s.repo.SaveRegistrationOrder(ctx, order); err != nil {
 				return err
 			}

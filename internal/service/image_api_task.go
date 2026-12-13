@@ -666,8 +666,10 @@ func (s *ImageAPITaskService) run(key string, identity Identity, mode string, in
 			values["account_email"] = imageErr.AccountEmail
 		}
 	}
-	// 缺号且开启自动补号时回到队列等待新账号，而不是直接失败
-	if supply := s.config.Registration.Normalized(); values["error_code"] == "insufficient_quota" && (supply.DemandEnabled || supply.PatrolEnabled) && !cancelled {
+	// 缺号（或可用账号都被上游限流）且开启自动补号时回到队列等待新账号，而不是直接失败；
+	// 等待总时长仍受 account_wait_seconds 约束。
+	code, _ := values["error_code"].(string)
+	if supply := s.config.Registration.Normalized(); imageTaskWaitsForAccount(code) && (supply.DemandEnabled || supply.PatrolEnabled) && !cancelled {
 		maps.Copy(values, map[string]any{"status": taskQueued, "phase": "waiting_account", "error": ""})
 	} else {
 		maps.Copy(values, map[string]any{"status": taskError, "phase": "error", "error": err.Error(), "forecast_images": 0})
