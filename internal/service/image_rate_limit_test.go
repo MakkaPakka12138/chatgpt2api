@@ -103,7 +103,7 @@ func TestMarkImageLimitedHonorsRetryAfter(t *testing.T) {
 }
 
 func TestImageTaskWaitsForAccountCodes(t *testing.T) {
-	for code, want := range map[string]bool{"insufficient_quota": true, "account_rate_limited": true, "upstream_error": false, "content_policy_violation": false} {
+	for code, want := range map[string]bool{"insufficient_quota": true, "account_rate_limited": true, "file_upload_limit": true, "upstream_error": false, "content_policy_violation": false, "account_validation_failed": false} {
 		if got := imageTaskWaitsForAccount(code); got != want {
 			t.Fatalf("imageTaskWaitsForAccount(%q) = %v, want %v", code, got, want)
 		}
@@ -132,16 +132,8 @@ func TestImageAPITaskWaitsWhenOnlyAccountIsRateLimited(t *testing.T) {
 	}
 }
 
-func TestMailboxTypeFirstIcloudThenOutlook(t *testing.T) {
-	if got := mailboxTypeForPosition(0); got != "icloud" {
-		t.Fatalf("position 0 = %s, want icloud", got)
-	}
-	for _, position := range []int{1, 2, 5} {
-		if got := mailboxTypeForPosition(position); got != "outlook" {
-			t.Fatalf("position %d = %s, want outlook", position, got)
-		}
-	}
-	// 升级前的旧订单没有记录邮箱类型，按原来的补号来源推断
+func TestOrderMailboxTypeKeepsStoredAndLegacyTypes(t *testing.T) {
+	// 已提交的订单重新提交时必须沿用原来的邮箱类型；升级前的旧订单没有记录，按原来的补号来源推断
 	if got := orderMailboxType(repository.RegistrationOrder{Trigger: "patrol"}); got != "icloud" {
 		t.Fatalf("legacy patrol = %s", got)
 	}
@@ -153,7 +145,7 @@ func TestMailboxTypeFirstIcloudThenOutlook(t *testing.T) {
 	}
 }
 
-func TestAccountSupplyPostsIcloudForFirstOrderAndOutlookForRest(t *testing.T) {
+func TestAccountSupplyPostsIcloudForEveryOrder(t *testing.T) {
 	var mu sync.Mutex
 	mailboxes := map[string]string{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -180,15 +172,16 @@ func TestAccountSupplyPostsIcloudForFirstOrderAndOutlookForRest(t *testing.T) {
 	env.config.Registration = config.Registration{DemandEnabled: boolPointer(true), BaseURL: server.URL, APIKey: "secret"}
 	supply.orderDelay = func(config.RegistrationSettings) time.Duration { return 0 }
 	tasks.Submit(ctx, Identity{ID: "key-1"}, ImageAPITaskInput{ClientTaskID: "job-1", RemainingImages: 60, Request: ImageRequest{Prompt: "cat", Count: 4}})
-	// 每次 tick 最多建一个号并提交上一次建的单：三次 tick 建两单并都提交给注册服务
-	for range 3 {
+	// 每次 tick 最多建一个号并提交上一次建的单：四次 tick 建三单并都提交给注册服务
+	for range 4 {
 		if err := supply.tick(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
 	orders, _ := env.repo.RegistrationOrders(ctx)
-	if len(orders) != 2 {
-		t.Fatalf("orders = %d, want 2", len(orders))
+	// 缺 3 个号：三次 tick 各建一单（间隔设为 0），三单同时注册
+	if len(orders) != 3 {
+		t.Fatalf("orders = %d, want 3", len(orders))
 	}
 	counts := map[string]int{}
 	mu.Lock()
@@ -199,11 +192,7 @@ func TestAccountSupplyPostsIcloudForFirstOrderAndOutlookForRest(t *testing.T) {
 		counts[order.MailboxType]++
 	}
 	mu.Unlock()
-	if counts["icloud"] != 1 || counts["outlook"] != 1 {
-		t.Fatalf("mailbox types = %v, want one icloud and one outlook", counts)
-	}
-	// 已有注册在进行中时新增的订单一律用 outlook
-	if got := mailboxTypeForPosition(len(orders)); got != "outlook" {
-		t.Fatalf("follow-up order = %s", got)
+	if len(orders) != 3 || counts["icloud"] != 3 {
+		t.Fatalf("mailbox types = %v, want every order on icloud", counts)
 	}
 }

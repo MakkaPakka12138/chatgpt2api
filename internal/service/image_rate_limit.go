@@ -46,8 +46,9 @@ func (s *AccountService) MarkImageLimited(ctx context.Context, token string, mes
 	return retryAfter
 }
 
-// imageTaskWaitsForAccount 判断异步生图任务失败后是否回到队列等待新账号：
-// 缺号，或可用账号都被上游限流。
+// imageTaskWaitsForAccount 判断异步生图任务失败后是否回到队列等待新账号：缺号、可用账号都被上游限流，
+// 或可用账号的上传次数都用完（用完的账号已被标记上传冷却，调度和补号都不再计入，不会原地空转）。
+// 验证时发现账号登录失效的情况，在选号阶段已按缺号（insufficient_quota）处理。
 func imageTaskWaitsForAccount(code string) bool {
-	return code == "insufficient_quota" || code == "account_rate_limited"
+	return code == "insufficient_quota" || code == "account_rate_limited" || code == "file_upload_limit"
 }

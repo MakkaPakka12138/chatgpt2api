@@ -194,7 +194,7 @@ func (s *AccountSupplyService) request(ctx context.Context, settings config.Regi
 		payload := map[string]any{
 			"request_id":         order.RequestID,
 			"want_refresh_token": settings.WantRefreshToken,
-			// 邮箱类型在创建订单时定下：一批补号里第一个用 icloud，其余用 outlook
+			// 邮箱类型在创建订单时定下（新订单统一 icloud），重新提交时沿用
 			"mailbox_type": orderMailboxType(order),
 		}
 		data, _ := json.Marshal(payload)
@@ -319,14 +319,9 @@ func (s *AccountSupplyService) reconcile(ctx context.Context, settings config.Re
 	return nil
 }
 
-// mailboxTypeForPosition 决定新订单用哪种邮箱：没有其他注册在进行时的第一个订单用 icloud，
-// 同批其余订单及已有注册进行中时新增的订单用 outlook。
-func mailboxTypeForPosition(position int) string {
-	if position == 0 {
-		return "icloud"
-	}
-	return "outlook"
-}
+// newOrderMailboxType 是新注册订单使用的邮箱类型。实测 outlook 新号几乎出不了图
+// （12-02 以来 58 个全部失效、共出图 56 张），新订单统一用 icloud。
+const newOrderMailboxType = "icloud"
 
 // orderMailboxType 返回订单的邮箱类型；升级前创建的旧订单没有记录时按补号来源推断：
 // 巡检补号用 icloud，按需补号用 outlook。
@@ -436,10 +431,9 @@ func (s *AccountSupplyService) tick(ctx context.Context) error {
 		required = max(required, textRequired)
 	}
 	deficit := max(0, required-pending)
-	probability := float64(settings.SuccessRatePercent) / 100
-	steady := int(math.Ceil(demand.ImageRate * float64(settings.RegistrationSeconds) / (capacity * probability)))
-	warmup := int(math.Ceil(float64(required*settings.RegistrationSeconds) / (probability * float64(settings.WarmupSeconds))))
-	concurrency := min(settings.MaxConcurrency, required, max(steady, warmup))
+	// 缺几个号就同时注册几个（不超过最大注册并发）；相邻两次建号之间的随机间隔在下面单独控制。
+	// 新号存活时间短，不再按"多久补齐"估算降低并发，否则缺多个号时只能一个接一个地建。
+	concurrency := min(settings.MaxConcurrency, required)
 	now := s.now()
 	s.mu.Lock()
 	if s.failures >= 3 {
@@ -463,7 +457,7 @@ func (s *AccountSupplyService) tick(ctx context.Context) error {
 		position := pending
 		order := repository.RegistrationOrder{RequestID: strings.ReplaceAll(uuid.NewString(), "-", ""), BaseURL: settings.BaseURL, Status: orderSubmitting, CreatedAt: float64(now.Unix()), UpdatedAt: float64(now.Unix()),
 			RequireImage: imageRequired > position, RequireText: settings.TextEnabled && textRequired > position,
-			Trigger: orderTrigger(position, settings, textPatrolRequired, patrolRequired), MailboxType: mailboxTypeForPosition(position)}
+			Trigger: orderTrigger(position, settings, textPatrolRequired, patrolRequired), MailboxType: newOrderMailboxType}
 		if err := s.repo.SaveRegistrationOrder(ctx, order); err != nil {
 			return err
 		}

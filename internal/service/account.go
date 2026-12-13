@@ -407,8 +407,11 @@ func (s *AccountService) ImageToken(ctx context.Context, selection ImageSelectio
 		if err != nil {
 			var selectionErr *AccountSelectionError
 			if errors.As(err, &selectionErr) && selectionErr.Code == "insufficient_quota" {
-				if len(failures) > 0 {
+				if len(failures) > 0 && !onlyInvalidatedAccounts(failures) {
 					return ImageGrant{}, validationSelectionError(attempts, failures)
+				}
+				if len(failures) > 0 {
+					s.accountLog(ctx, "验证时发现的失效账号已移除，剩余账号接不了本次任务，按无可用账号处理", map[string]any{"source": "image_token", "invalidated": len(failures)})
 				}
 				return ImageGrant{}, noAvailableImageAccount(len(selection.Digests) > 0, filter)
 			}
@@ -453,7 +456,7 @@ func (s *AccountService) ImageToken(ctx context.Context, selection ImageSelectio
 		}
 		s.releaseImageAccount(ctx, selected)
 	}
-	if len(failures) > 0 {
+	if len(failures) > 0 && !onlyInvalidatedAccounts(failures) {
 		return ImageGrant{}, validationSelectionError(attempts, failures)
 	}
 	if candidates, err := s.repo.ImageCandidates(ctx, selection.Routes, selection.Plans, sortedEmails(attempted), false); err == nil {

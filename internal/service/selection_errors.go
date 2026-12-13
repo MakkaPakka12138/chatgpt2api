@@ -52,6 +52,20 @@ func validationSelectionError(attempts int, failures []map[string]any) *AccountS
 	}
 }
 
+// onlyInvalidatedAccounts 判断验证失败是否全是账号登录已失效：这些账号在验证时已被移入异常列表，
+// 剩下的情况等同于没有可用账号，任务应回到队列等补号，而不是报验证失败。
+func onlyInvalidatedAccounts(failures []map[string]any) bool {
+	if len(failures) == 0 {
+		return false
+	}
+	for _, failure := range failures {
+		if failure["category"] != "authentication" {
+			return false
+		}
+	}
+	return true
+}
+
 func selectionExhausted(attempts int) *AccountSelectionError {
 	return &AccountSelectionError{
 		Message:   fmt.Sprintf("已检查 %d 个账号，仍未找到符合条件的生图账号，已达到本次检查上限。请稍后重试。", attempts),

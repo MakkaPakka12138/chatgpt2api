@@ -176,8 +176,8 @@ func TestAccountSupplyCreatesOrdersForDemand(t *testing.T) {
 	}
 	orders, _ := env.repo.RegistrationOrders(ctx)
 	status := supply.Status(ctx)
-	// 60 张需求 / 每号 25 张 → 缺 3 个账号；注册 90 秒、成功率 80%、300 秒补齐 → 并发 2；每次 tick 最多建一个号
-	if status["needed_accounts"] != 3 || status["target_concurrency"] != 2 || len(orders) != 1 {
+	// 60 张需求 / 每号 25 张 → 缺 3 个账号 → 同时注册 3 个（不超过最大并发 3）；每次 tick 最多建一个号
+	if status["needed_accounts"] != 3 || status["target_concurrency"] != 3 || len(orders) != 1 {
 		t.Fatalf("orders = %d, status = %v", len(orders), status)
 	}
 	// 注册服务一直报失败：连续 3 次失败后暂停新注册

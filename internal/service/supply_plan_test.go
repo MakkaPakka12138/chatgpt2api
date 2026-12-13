@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,7 +14,24 @@ import (
 
 	"github.com/basketikun/chatgpt2api/internal/config"
 	"github.com/basketikun/chatgpt2api/internal/repository"
+	chatgpt "github.com/basketikun/chatgpt2api/internal/upstream"
 )
+
+// newRegistrationServer 是一直返回"注册中"的假注册服务。
+func newRegistrationServer(t *testing.T) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			var body map[string]any
+			json.NewDecoder(r.Body).Decode(&body)
+			json.NewEncoder(w).Encode(map[string]any{"request_id": body["request_id"], "status": "running"})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"request_id": r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:], "status": "running"})
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
 
 func digestsOf(prefix string, count int) []string {
 	result := make([]string, count)
@@ -192,7 +210,7 @@ func TestAccountSupplySpacesOutOrders(t *testing.T) {
 func TestAccountSupplyCreatesTextAccountsOnDemand(t *testing.T) {
 	env, _, supply := newTaskEnv(t)
 	ctx := context.Background()
-	env.config.Registration = config.Registration{DemandEnabled: boolPointer(true), TextEnabled: boolPointer(true), BaseURL: "http://c", APIKey: "k",
+	env.config.Registration = config.Registration{DemandEnabled: boolPointer(true), TextEnabled: boolPointer(true), BaseURL: newRegistrationServer(t), APIKey: "k",
 		MinImageQuota: intPointer(0), MinTextAccounts: intPointer(0), MinTextQuota: intPointer(0)}
 	supply.orderDelay = func(config.RegistrationSettings) time.Duration { return 0 }
 	supply.tick(ctx)
@@ -246,5 +264,52 @@ func TestTextTokenWaitRegistersDemand(t *testing.T) {
 	wg.Wait()
 	if supply.textWaiting() != 0 {
 		t.Fatalf("waiters = %d after the request ended", supply.textWaiting())
+	}
+}
+
+// 缺几个号就同时注册几个（不超过最大并发）：前一个还在注册时，间隔一到就发下一个建号请求。
+func TestAccountSupplyRegistersShortfallInParallel(t *testing.T) {
+	env, tasks, supply := newTaskEnv(t)
+	ctx := context.Background()
+	// warmup_seconds 很长时旧的估算只给 1 个并发，现在不再受它限制
+	env.config.Registration = config.Registration{DemandEnabled: boolPointer(true), BaseURL: newRegistrationServer(t), APIKey: "k", MinImageQuota: intPointer(0), WarmupSeconds: intPointer(3600), AccountCapacity: intPointer(20)}
+	clock := time.Now()
+	supply.now = func() time.Time { return clock }
+	tasks.Submit(ctx, Identity{ID: "key-1"}, ImageAPITaskInput{ClientTaskID: "job-1", RemainingImages: 60, Request: ImageRequest{Prompt: "cat", Count: 4}})
+	active := func() int {
+		orders, _ := env.repo.RegistrationOrders(ctx)
+		count := 0
+		for _, order := range orders {
+			if orderActive(order.Status) {
+				count++
+			}
+		}
+		return count
+	}
+	for step := 1; step <= 4; step++ {
+		supply.tick(ctx)
+		want := min(step, 3)
+		if got := active(); got != want {
+			t.Fatalf("after %d spaced ticks registering = %d, want %d (status %v)", step, got, want, supply.Status(ctx))
+		}
+		clock = clock.Add(61 * time.Second)
+	}
+	if status := supply.Status(ctx); status["target_concurrency"] != 3 {
+		t.Fatalf("target_concurrency = %v, want 3", status["target_concurrency"])
+	}
+}
+
+// 验证时发现的失效账号会被移入异常列表；全是这种失败时按缺号处理（任务回队列等补号），
+// 网络、代理等其他验证失败仍报验证失败。
+func TestOnlyInvalidatedAccountsTreatedAsNoAccount(t *testing.T) {
+	token := testToken("dead@example.com")
+	invalidated := validationDiagnostic(chatgpt.ErrTokenInvalidated, token)
+	unauthorized := validationDiagnostic(&chatgpt.UpstreamHTTPError{StatusCode: 401, Context: "/backend-api/me"}, token)
+	proxy := validationDiagnostic(errors.New("proxyconnect tcp: connection refused"), token)
+	if !onlyInvalidatedAccounts([]map[string]any{invalidated, unauthorized}) {
+		t.Fatalf("invalidated-only failures should count as no account: %v %v", invalidated, unauthorized)
+	}
+	if onlyInvalidatedAccounts([]map[string]any{invalidated, proxy}) || onlyInvalidatedAccounts(nil) {
+		t.Fatal("mixed or empty failures must still report validation failure")
 	}
 }
