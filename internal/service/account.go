@@ -31,11 +31,14 @@ type AccountService struct {
 	logs               *LogService
 	uploadMu           sync.Mutex
 	uploadReservations map[string]int
-	recoverMu          sync.Mutex
+	// uploadHolds 是已选中账号、还没传完的参考图：账号 → 参考图摘要 → 持有的生成数。
+	// 选号时就为要上传的参考图预留上传次数，避免几个任务同时选中同一个新号、一起把上传次数用光。
+	uploadHolds map[string]map[string]int
+	recoverMu   sync.Mutex
 }
 
 func NewAccountService(repo *repository.Repository, proxy *ProxyService) *AccountService {
-	return &AccountService{repo: repo, proxy: proxy, refs: NewReferenceCache(), uploadReservations: map[string]int{}}
+	return &AccountService{repo: repo, proxy: proxy, refs: NewReferenceCache(), uploadReservations: map[string]int{}, uploadHolds: map[string]map[string]int{}}
 }
 
 func (s *AccountService) List(ctx context.Context, page int, pageSize int, query string, accountType string, status string) ([]repository.Account, int64, []string, error) {
@@ -303,6 +306,15 @@ type ImageGrant struct {
 	Token      string
 	Email      string
 	LastResort bool
+	// releaseUploads 释放选号时为参考图预留的上传次数；生成结束时调用
+	releaseUploads func()
+}
+
+// Release 释放本次选号预留的上传次数（可重复调用）。
+func (g ImageGrant) Release() {
+	if g.releaseUploads != nil {
+		g.releaseUploads()
+	}
 }
 
 func (s *AccountService) sequential() bool {
@@ -316,10 +328,26 @@ func needsWebUpload(account repository.Account, routes []string) bool {
 
 // canUploadReferences 账号能否上传本次全部未缓存参考图：没有上传冷却，且余量未知或足够。
 func (s *AccountService) canUploadReferences(account repository.Account, selection ImageSelection, now time.Time) bool {
+	s.uploadMu.Lock()
+	defer s.uploadMu.Unlock()
+	return s.canUploadReferencesLocked(account, selection, now)
+}
+
+// canUploadReferencesLocked 判断账号还能否传完本次缺的参考图：剩余上传次数要先扣掉其他已选中、
+// 还没传完的参考图；别人已预留的同一张参考图会被复用，不重复计算。调用方持有 uploadMu。
+func (s *AccountService) canUploadReferencesLocked(account repository.Account, selection ImageSelection, now time.Time) bool {
 	if len(selection.Digests) == 0 || !needsWebUpload(account, selection.Routes) {
 		return true
 	}
-	needed := s.refs.Missing(*account.Email, selection.Digests)
+	email := *account.Email
+	held := s.uploadHolds[email]
+	own := []string{}
+	for _, digest := range selection.Digests {
+		if held[digest] == 0 {
+			own = append(own, digest)
+		}
+	}
+	needed := s.refs.Missing(email, own)
 	if needed == 0 {
 		return true
 	}
@@ -327,7 +355,60 @@ func (s *AccountService) canUploadReferences(account repository.Account, selecti
 		return false
 	}
 	remaining := uploadRemaining(account, now)
-	return remaining == nil || *remaining >= needed
+	return remaining == nil || *remaining-s.outstandingHoldsLocked(email) >= needed
+}
+
+// outstandingHoldsLocked 是账号上已预留、还没开始上传的参考图张数（已缓存或正在上传的已从剩余次数里扣过）。
+func (s *AccountService) outstandingHoldsLocked(email string) int {
+	held := s.uploadHolds[email]
+	if len(held) == 0 {
+		return 0
+	}
+	digests := make([]string, 0, len(held))
+	for digest := range held {
+		digests = append(digests, digest)
+	}
+	return s.refs.Missing(email, digests)
+}
+
+// holdReferenceUploads 原子地检查并预留本次要上传的参考图；返回释放函数。
+func (s *AccountService) holdReferenceUploads(account repository.Account, selection ImageSelection, now time.Time) (bool, func()) {
+	if len(selection.Digests) == 0 || !needsWebUpload(account, selection.Routes) {
+		return true, func() {}
+	}
+	email := *account.Email
+	s.uploadMu.Lock()
+	defer s.uploadMu.Unlock()
+	if !s.canUploadReferencesLocked(account, selection, now) {
+		return false, nil
+	}
+	digests := uniqueDigests(selection.Digests)
+	held := s.uploadHolds[email]
+	if held == nil {
+		held = map[string]int{}
+		s.uploadHolds[email] = held
+	}
+	for _, digest := range digests {
+		held[digest]++
+	}
+	var once sync.Once
+	return true, func() {
+		once.Do(func() {
+			s.uploadMu.Lock()
+			defer s.uploadMu.Unlock()
+			held := s.uploadHolds[email]
+			for _, digest := range digests {
+				if held[digest] <= 1 {
+					delete(held, digest)
+				} else {
+					held[digest]--
+				}
+			}
+			if len(held) == 0 {
+				delete(s.uploadHolds, email)
+			}
+		})
+	}
 }
 
 // preferredUploadQuota 低上传余量只是降低优先级，不是硬性排除。
@@ -348,11 +429,22 @@ func (s *AccountService) canAttemptLastResort(account repository.Account, select
 	if len(selection.Digests) == 0 || !needsWebUpload(account, selection.Routes) {
 		return true
 	}
+	// 开启图片补号时不走"裁剪参考图兜底"：裁掉参考图会降低出图质量，还会和其他已选中该号的任务
+	// 抢上传次数（几个任务各传几张、谁都传不全）。没有能传完整参考图的账号时回队列等补号。
+	if settings := s.proxy.config.Registration.Normalized(); settings.DemandEnabled || settings.PatrolEnabled {
+		return false
+	}
 	if _, blocked := uploadBlocked(account, now); blocked {
 		return false
 	}
 	remaining := uploadRemaining(account, now)
-	return remaining != nil && *remaining >= lastResortMinUploads
+	if remaining == nil {
+		return false
+	}
+	s.uploadMu.Lock()
+	available := *remaining - s.outstandingHoldsLocked(*account.Email)
+	s.uploadMu.Unlock()
+	return available >= lastResortMinUploads
 }
 
 // ReferenceKeepCount 返回该账号现在能使用的前几张参考图：已缓存的不消耗额度，
@@ -451,8 +543,14 @@ func (s *AccountService) ImageToken(ctx context.Context, selection ImageSelectio
 			continue
 		}
 		now := time.Now()
-		if account.Status == repository.StatusNormal && account.Quota > 0 && !imageBlocked(account, now) && (account.IsCodex || slices.Contains(selection.Routes, "web")) && (len(selection.Plans) == 0 || slices.Contains(selection.Plans, account.Type)) && (lastResort || s.canUploadReferences(account, selection, now)) {
-			return ImageGrant{Token: account.AccessToken, Email: email, LastResort: lastResort}, nil
+		if account.Status == repository.StatusNormal && account.Quota > 0 && !imageBlocked(account, now) && (account.IsCodex || slices.Contains(selection.Routes, "web")) && (len(selection.Plans) == 0 || slices.Contains(selection.Plans, account.Type)) {
+			if lastResort {
+				return ImageGrant{Token: account.AccessToken, Email: email, LastResort: true}, nil
+			}
+			// 选中时就预留要上传的参考图次数：并发选号的其他任务看到的是扣掉预留后的余量
+			if ok, release := s.holdReferenceUploads(account, selection, now); ok {
+				return ImageGrant{Token: account.AccessToken, Email: email, releaseUploads: release}, nil
+			}
 		}
 		s.releaseImageAccount(ctx, selected)
 	}

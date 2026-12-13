@@ -121,7 +121,10 @@ func (s *AccountService) ImageSupplyAccounts(ctx context.Context, groups []Deman
 			if _, blocked := uploadBlocked(account, now); blocked {
 				item.Uploads = 0
 			} else if remaining := uploadRemaining(account, now); remaining != nil {
-				item.Uploads = *remaining
+				// 扣掉其他任务选中后预留、还没上传的参考图
+				s.uploadMu.Lock()
+				item.Uploads = max(0, *remaining-s.outstandingHoldsLocked(*account.Email))
+				s.uploadMu.Unlock()
 			}
 			for index, group := range groups {
 				item.Missing[index] = s.refs.Missing(*account.Email, group.Digests)

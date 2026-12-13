@@ -313,3 +313,124 @@ func TestOnlyInvalidatedAccountsTreatedAsNoAccount(t *testing.T) {
 		t.Fatal("mixed or empty failures must still report validation failure")
 	}
 }
+
+func refImages(prefix string, count int) ([][]byte, []string) {
+	images, digests := make([][]byte, count), make([]string, count)
+	for index := range images {
+		images[index] = []byte(fmt.Sprintf("%s-image-%d", prefix, index))
+		digests[index] = ReferenceDigest(images[index])
+	}
+	return images, digests
+}
+
+// 几个任务同时选号时，选中即预留要上传的参考图：新号 15 次上传只够一个 10 张参考图的商品，
+// 第二个商品要换号或等号，不能两个一起挤上去把上传次数用光。
+func TestUploadHoldsKeepConcurrentTasksOffTheSameNewAccount(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	now := time.Now()
+	// 开启按需补号：没有能传完整参考图的账号时等补号，不走裁剪参考图兜底
+	env.config.Registration = config.Registration{DemandEnabled: boolPointer(true)}
+	fresh := env.add(t, "fresh@example.com", repository.Account{Quota: 25, UploadRemaining: intPointer(15)})
+	_, digestsA := refImages("a", 10)
+	_, digestsB := refImages("b", 10)
+	selectionA := ImageSelection{Routes: []string{"web"}, Digests: digestsA}
+	selectionB := ImageSelection{Routes: []string{"web"}, Digests: digestsB}
+
+	ok, releaseA := env.accounts.holdReferenceUploads(fresh, selectionA, now)
+	if !ok {
+		t.Fatal("first product should get the fresh account")
+	}
+	// 同一商品的其他几张图共用这批参考图，可以继续用这个号
+	if ok, releaseSame := env.accounts.holdReferenceUploads(fresh, selectionA, now); !ok {
+		t.Fatal("images of the same product share the held references")
+	} else {
+		releaseSame()
+	}
+	// 另一个商品要再传 10 张，15 - 10 = 5 不够
+	if env.accounts.canUploadReferences(fresh, selectionB, now) {
+		t.Fatal("second product must not pile onto the fresh account")
+	}
+	if ok, _ := env.accounts.holdReferenceUploads(fresh, selectionB, now); ok {
+		t.Fatal("hold for the second product should be refused")
+	}
+	// 只有这一个号时，第二个商品选不到号（回队列等补号）；有另一个号时选另一个
+	if _, _, err := env.accounts.claimImageAccount(ctx, selectionB, map[string]bool{}); err == nil {
+		t.Fatal("second product should find no account while the fresh one is held")
+	}
+	env.add(t, "other@example.com", repository.Account{Quota: 25, UploadRemaining: intPointer(15)})
+	picked, _, err := env.accounts.claimImageAccount(ctx, selectionB, map[string]bool{})
+	if err != nil || *picked.Email != "other@example.com" {
+		t.Fatalf("second product picked %v err=%v, want other@example.com", picked.Email, err)
+	}
+	env.accounts.releaseImageAccount(ctx, picked)
+	// 补号统计也扣掉预留
+	accounts, _ := env.accounts.ImageSupplyAccounts(ctx, []DemandGroup{{Images: 4, Digests: digestsB}})
+	for _, account := range accounts {
+		if account.Uploads == 5 {
+			releaseA()
+			releaseA()
+			if env.accounts.canUploadReferences(fresh, selectionB, now) != true {
+				t.Fatal("released hold should give the uploads back")
+			}
+			return
+		}
+	}
+	t.Fatalf("supply accounts = %+v, want the fresh account at 5 uploads", accounts)
+}
+
+// 参考图传完后已缓存、数据库里的剩余次数也已扣减，预留不再重复扣。
+func TestUploadHoldsDoNotDoubleCountUploadedReferences(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	now := time.Now()
+	images, digests := refImages("a", 10)
+	account := env.add(t, "fresh@example.com", repository.Account{Quota: 25, UploadRemaining: intPointer(5)})
+	ok, release := env.accounts.holdReferenceUploads(account, ImageSelection{Routes: []string{"web"}, Digests: digests}, now)
+	if ok {
+		t.Fatal("5 uploads cannot hold 10 references")
+	}
+	account = env.add(t, "big@example.com", repository.Account{Quota: 25, UploadRemaining: intPointer(15)})
+	ok, release = env.accounts.holdReferenceUploads(account, ImageSelection{Routes: []string{"web"}, Digests: digests}, now)
+	if !ok {
+		t.Fatal("15 uploads should hold 10 references")
+	}
+	defer release()
+	for _, image := range images {
+		env.accounts.References().GetOrUpload(ctx, "big@example.com", image, func() (map[string]any, error) {
+			return map[string]any{"file_id": "f"}, nil
+		})
+	}
+	env.repo.UpdateAccount(ctx, "big@example.com", map[string]any{"upload_remaining": 5})
+	account, _ = env.repo.AccountByEmail(ctx, "big@example.com")
+	_, small := refImages("c", 5)
+	if !env.accounts.canUploadReferences(account, ImageSelection{Routes: []string{"web"}, Digests: small}, now) {
+		t.Fatal("uploaded references are already deducted; the remaining 5 uploads should be usable")
+	}
+}
+
+// 未开启补号时保留裁剪参考图兜底，但也要扣掉其他任务已预留的上传次数。
+func TestLastResortRespectsHoldsWhenSupplyIsOff(t *testing.T) {
+	env := newTestEnv(t)
+	now := time.Now()
+	fresh := env.add(t, "fresh@example.com", repository.Account{Quota: 25, UploadRemaining: intPointer(15)})
+	_, digestsA := refImages("a", 12)
+	_, digestsB := refImages("b", 10)
+	selectionB := ImageSelection{Routes: []string{"web"}, Digests: digestsB}
+	if !env.accounts.canAttemptLastResort(fresh, selectionB, now) {
+		t.Fatal("15 free uploads should allow a last-resort attempt")
+	}
+	ok, release := env.accounts.holdReferenceUploads(fresh, ImageSelection{Routes: []string{"web"}, Digests: digestsA}, now)
+	if !ok {
+		t.Fatal("hold should succeed")
+	}
+	defer release()
+	// 15 - 12 = 3，刚好够兜底下限
+	if !env.accounts.canAttemptLastResort(fresh, selectionB, now) {
+		t.Fatal("3 unheld uploads should still allow a last-resort attempt")
+	}
+	env.config.Registration = config.Registration{DemandEnabled: boolPointer(true)}
+	if env.accounts.canAttemptLastResort(fresh, selectionB, now) {
+		t.Fatal("last resort must be off while account supply is enabled")
+	}
+}

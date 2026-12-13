@@ -425,7 +425,10 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 	}
 	token := grant.Token
 	success := false
-	defer func() { s.accounts.ReleaseImageToken(context.Background(), token, success) }()
+	defer func() {
+		grant.Release()
+		s.accounts.ReleaseImageToken(context.Background(), token, success)
+	}()
 	account, _ := s.accounts.Account(ctx, token)
 	codex := account.IsCodex && slices.Contains(callLog.identity.Routes, "codex")
 	email := grant.Email
