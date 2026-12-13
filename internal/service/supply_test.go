@@ -168,14 +168,16 @@ func TestAccountSupplyCreatesOrdersForDemand(t *testing.T) {
 	env, tasks, supply := newTaskEnv(t)
 	ctx := context.Background()
 	env.config.Registration = config.Registration{DemandEnabled: boolPointer(true), BaseURL: server.URL, APIKey: "secret"}
+	// 本用例只验证缺口和失败退避，建号间隔在 TestAccountSupplySpacesOutOrders 里单独验证
+	supply.orderDelay = func(config.RegistrationSettings) time.Duration { return 0 }
 	tasks.Submit(ctx, Identity{ID: "key-1"}, ImageAPITaskInput{ClientTaskID: "job-1", RemainingImages: 60, Request: ImageRequest{Prompt: "cat", Count: 4}})
 	if err := supply.tick(ctx); err != nil {
 		t.Fatal(err)
 	}
 	orders, _ := env.repo.RegistrationOrders(ctx)
 	status := supply.Status(ctx)
-	// 60 张需求 / 每号 25 张 → 缺 3 个账号；注册 90 秒、成功率 80%、300 秒补齐 → 并发 2
-	if status["needed_accounts"] != 3 || status["target_concurrency"] != 2 || len(orders) != 2 {
+	// 60 张需求 / 每号 25 张 → 缺 3 个账号；注册 90 秒、成功率 80%、300 秒补齐 → 并发 2；每次 tick 最多建一个号
+	if status["needed_accounts"] != 3 || status["target_concurrency"] != 2 || len(orders) != 1 {
 		t.Fatalf("orders = %d, status = %v", len(orders), status)
 	}
 	// 注册服务一直报失败：连续 3 次失败后暂停新注册

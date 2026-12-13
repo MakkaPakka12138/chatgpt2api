@@ -448,35 +448,58 @@ func (s *ImageAPITaskService) DemandSnapshot() Demand {
 	now := s.now()
 	nowTS := float64(now.UnixNano()) / 1e9
 	latest := map[string]map[string]any{}
+	groups := map[string]*DemandGroup{}
 	pending := 0
 	var references []string
 	for _, record := range s.tasks {
 		status := recordString(record, "status")
+		demandKey := recordString(record, "owner_id") + ":" + recordString(record, "demand_key")
 		if status == taskQueued || status == taskRunning {
-			pending += recordInt(record, "n", 1)
-			if references == nil {
-				if digests, ok := record["reference_digests"].([]any); ok && len(digests) > 0 {
-					for _, digest := range digests {
-						if text, ok := digest.(string); ok {
-							references = append(references, text)
-						}
-					}
-				} else if digests, ok := record["reference_digests"].([]string); ok && len(digests) > 0 {
+			count := recordInt(record, "n", 1)
+			pending += count
+			group := groups[demandKey]
+			if group == nil {
+				group = &DemandGroup{}
+				groups[demandKey] = group
+			}
+			group.Images += count
+			if digests := recordDigestList(record); len(digests) > 0 {
+				group.Digests = digests
+				if references == nil {
 					references = digests
 				}
 			}
 		}
-		demandKey := recordString(record, "owner_id") + ":" + recordString(record, "demand_key")
 		if current, ok := latest[demandKey]; !ok || recordFloat(record, "created_ts") > recordFloat(current, "created_ts") {
 			latest[demandKey] = record
 		}
 	}
 	forecast := 0
-	for _, record := range latest {
+	for demandKey, record := range latest {
 		if recordFloat(record, "forecast_until") > nowTS {
-			forecast += recordInt(record, "forecast_images", 0)
+			images := recordInt(record, "forecast_images", 0)
+			forecast += images
+			if images > 0 {
+				group := groups[demandKey]
+				if group == nil {
+					group = &DemandGroup{Digests: recordDigestList(record)}
+					groups[demandKey] = group
+				}
+				group.Images += images
+			}
 		}
 	}
+	demandGroups := make([]DemandGroup, 0, len(groups))
+	for _, group := range groups {
+		demandGroups = append(demandGroups, *group)
+	}
+	// 需求大的任务先分配现有账号，结果与 map 遍历顺序无关
+	sort.Slice(demandGroups, func(i, j int) bool {
+		if demandGroups[i].Images != demandGroups[j].Images {
+			return demandGroups[i].Images > demandGroups[j].Images
+		}
+		return strings.Join(demandGroups[i].Digests, ",") < strings.Join(demandGroups[j].Digests, ",")
+	})
 	recent := s.completed[:0]
 	total := 0
 	for _, item := range s.completed {
@@ -486,7 +509,24 @@ func (s *ImageAPITaskService) DemandSnapshot() Demand {
 		}
 	}
 	s.completed = recent
-	return Demand{PendingImages: pending + forecast, ImageRate: float64(total) / 300, ReferenceDigests: references}
+	return Demand{PendingImages: pending + forecast, ImageRate: float64(total) / 300, ReferenceDigests: references, Groups: demandGroups}
+}
+
+// recordDigestList 读取任务记录里的参考图摘要（内存中为 []string，重启恢复后为 []any）。
+func recordDigestList(record map[string]any) []string {
+	switch digests := record["reference_digests"].(type) {
+	case []string:
+		return digests
+	case []any:
+		result := make([]string, 0, len(digests))
+		for _, digest := range digests {
+			if text, ok := digest.(string); ok {
+				result = append(result, text)
+			}
+		}
+		return result
+	}
+	return nil
 }
 
 func (s *ImageAPITaskService) signal() {

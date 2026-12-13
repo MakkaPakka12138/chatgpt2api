@@ -178,9 +178,10 @@ func TestAccountSupplyPostsIcloudForFirstOrderAndOutlookForRest(t *testing.T) {
 	env, tasks, supply := newTaskEnv(t)
 	ctx := context.Background()
 	env.config.Registration = config.Registration{DemandEnabled: boolPointer(true), BaseURL: server.URL, APIKey: "secret"}
+	supply.orderDelay = func(config.RegistrationSettings) time.Duration { return 0 }
 	tasks.Submit(ctx, Identity{ID: "key-1"}, ImageAPITaskInput{ClientTaskID: "job-1", RemainingImages: 60, Request: ImageRequest{Prompt: "cat", Count: 4}})
-	// 第一次 tick 建单，第二次 tick 提交给注册服务
-	for range 2 {
+	// 每次 tick 最多建一个号并提交上一次建的单：三次 tick 建两单并都提交给注册服务
+	for range 3 {
 		if err := supply.tick(ctx); err != nil {
 			t.Fatal(err)
 		}

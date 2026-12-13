@@ -686,6 +686,9 @@ func (s *AIService) textTokenWithWait(ctx context.Context, attempted map[string]
 	settings := s.config.Registration.Normalized()
 	deadline := time.Now().Add(time.Duration(settings.AccountWaitSeconds) * time.Second)
 	waiting := false
+	// 等待期间登记为对话需求，补号服务据此按需建号；返回前结束登记
+	stopWaiting := func() {}
+	defer func() { stopWaiting() }()
 	for {
 		token, err := s.accounts.TextTokenForModel(ctx, attempted, accountTypes, model)
 		if err != ErrNoTextAccount || !settings.TextEnabled {
@@ -700,6 +703,7 @@ func (s *AIService) textTokenWithWait(ctx context.Context, attempted map[string]
 		if !waiting {
 			waiting = true
 			callLog.Add("等待可用对话账号", map[string]any{"wait_seconds": settings.AccountWaitSeconds})
+			stopWaiting = s.supply.TextWaitStarted()
 		}
 		if s.supply != nil {
 			s.supply.Wake()

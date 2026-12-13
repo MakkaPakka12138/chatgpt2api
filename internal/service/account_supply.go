@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"strings"
 	"sync"
@@ -24,6 +25,14 @@ type Demand struct {
 	PendingImages    int
 	ImageRate        float64
 	ReferenceDigests []string
+	// Groups 按业务任务分组的需求：每组有自己的参考图，按需补号逐组判断现有账号能否接上。
+	Groups []DemandGroup
+}
+
+// DemandGroup 是一个业务任务（同一 demand_key）还需要的图片数和它的参考图。
+type DemandGroup struct {
+	Images  int
+	Digests []string
 }
 
 const (
@@ -55,13 +64,61 @@ type AccountSupplyService struct {
 	lastErr  string
 	state    map[string]any
 	now      func() time.Time
+	// nextOrderAt 之前不建新号：相邻两次建号之间随机等待一段时间
+	nextOrderAt time.Time
+	// orderDelay 返回下一次建号前的等待时长，测试可替换
+	orderDelay func(settings config.RegistrationSettings) time.Duration
+	// textWaiters 是正在等待可用对话账号的请求数，用于对话按需补号
+	textWaiters int
 }
 
 func NewAccountSupplyService(repo *repository.Repository, accounts *AccountService, cfg *config.Config) *AccountSupplyService {
 	// 与注册服务直连，不使用系统代理环境变量
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	return &AccountSupplyService{repo: repo, accounts: accounts, config: cfg, demand: func() Demand { return Demand{} }, client: &http.Client{Transport: transport, Timeout: 15 * time.Second}, wake: make(chan struct{}, 1), state: map[string]any{}, now: time.Now}
+	return &AccountSupplyService{repo: repo, accounts: accounts, config: cfg, demand: func() Demand { return Demand{} }, client: &http.Client{Transport: transport, Timeout: 15 * time.Second}, wake: make(chan struct{}, 1), state: map[string]any{}, now: time.Now, orderDelay: randomOrderDelay}
+}
+
+func unixOrZero(value time.Time) float64 {
+	if value.IsZero() {
+		return 0
+	}
+	return float64(value.Unix())
+}
+
+// randomOrderDelay 在设置的区间内随机取下一次建号前的等待时长。
+func randomOrderDelay(settings config.RegistrationSettings) time.Duration {
+	low, high := settings.OrderIntervalMinSeconds, settings.OrderIntervalMaxSeconds
+	seconds := low
+	if high > low {
+		seconds += rand.IntN(high - low + 1)
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// TextWaitStarted 登记一个正在等待可用对话账号的请求，并唤醒补号；返回结束登记的函数。
+func (s *AccountSupplyService) TextWaitStarted() func() {
+	if s == nil {
+		return func() {}
+	}
+	s.mu.Lock()
+	s.textWaiters++
+	s.mu.Unlock()
+	s.Wake()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.textWaiters = max(0, s.textWaiters-1)
+			s.mu.Unlock()
+		})
+	}
+}
+
+func (s *AccountSupplyService) textWaiting() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.textWaiters
 }
 
 // SetDemand 接入图片任务的需求快照。
@@ -290,7 +347,7 @@ func orderTrigger(position int, settings config.RegistrationSettings, textRequir
 	if settings.TextEnabled && textRequired > position {
 		return "patrol"
 	}
-	if position < patrolRequired {
+	if settings.PatrolEnabled && position < patrolRequired {
 		return "patrol"
 	}
 	return "demand"
@@ -330,9 +387,20 @@ func (s *AccountSupplyService) tick(ctx context.Context) error {
 		return err
 	}
 	capacity := float64(settings.AccountCapacity)
-	// 巡查补号：补足最低可用账号数及储备额度；按需补号：只看待生成图片缺多少额度
+	// 巡查补号：补足最低可用账号数及储备额度
 	patrolRequired := max(max(0, settings.MinReadyAccounts-pool.ReadyAccounts), int(math.Ceil(float64(max(0, settings.MinReadyAccounts*settings.MinReadyQuota-pool.RemainingTotal))/capacity)))
+	// 按需补号：逐个任务判断现有账号能否接上（出图额度、上传次数、参考图缓存），
+	// 接不住的部分再按新号的出图额度和上传次数估算要建几个号
 	demandRequired := int(math.Ceil(float64(max(0, demand.PendingImages-pool.RemainingTotal)) / capacity))
+	shortfallImages := max(0, demand.PendingImages-pool.RemainingTotal)
+	if len(demand.Groups) > 0 {
+		supplyAccounts, err := s.accounts.ImageSupplyAccounts(ctx, demand.Groups)
+		if err != nil {
+			return err
+		}
+		plan := planImageAccounts(demand.Groups, supplyAccounts, settings.AccountCapacity, settings.AccountUploadCapacity)
+		demandRequired, shortfallImages = plan.AccountsNeeded, plan.ShortfallImages
+	}
 	// 图片总额度储备跟随任一图片补号开关，空闲时也保持一定余量
 	imageQuotaRequired := 0
 	if settings.MinImageQuota > 0 {
@@ -354,7 +422,15 @@ func (s *AccountSupplyService) tick(ctx context.Context) error {
 	if settings.MinTextQuota > 0 && (textPool.KnownAccounts > 0 || textPool.UnknownAccounts == 0) {
 		textQuotaRequired = int(math.Ceil(float64(max(0, settings.MinTextQuota+1-textPool.RemainingTotal)) / float64(settings.TextAccountCapacity)))
 	}
-	textRequired := max(textAccountRequired, textQuotaRequired)
+	textPatrolRequired := max(textAccountRequired, textQuotaRequired)
+	// 对话按需补号：有请求在等可用对话账号（说明现有账号都接不了）时，按等待请求数补号，
+	// 每号可承接 TextAccountCapacity 次对话；注册中的订单在下面从缺口里扣除，不会重复下单
+	textWaiters := s.textWaiting()
+	textDemandRequired := 0
+	if textWaiters > 0 {
+		textDemandRequired = int(math.Ceil(float64(textWaiters) / float64(settings.TextAccountCapacity)))
+	}
+	textRequired := max(textPatrolRequired, textDemandRequired)
 	required := imageRequired
 	if settings.TextEnabled {
 		required = max(required, textRequired)
@@ -375,20 +451,25 @@ func (s *AccountSupplyService) tick(ctx context.Context) error {
 		"min_image_quota": settings.MinImageQuota, "image_quota_required": imageQuotaRequired,
 		"text_enabled": settings.TextEnabled, "text_required": textRequired, "text_account_required": textAccountRequired, "text_quota_required": textQuotaRequired,
 		"min_text_accounts": settings.MinTextAccounts, "min_text_quota": settings.MinTextQuota,
+		"text_waiters": textWaiters, "text_demand_required": textDemandRequired, "demand_shortfall_images": shortfallImages,
+		"account_upload_capacity": settings.AccountUploadCapacity, "next_order_at": unixOrZero(s.nextOrderAt),
 		"ready_text_accounts": textPool.ReadyAccounts, "unknown_text_accounts": textPool.UnknownAccounts, "remaining_text_quota": textPool.RemainingTotal,
 		"ready_accounts": pool.ReadyAccounts, "remaining_images": pool.RemainingTotal, "pending_images": demand.PendingImages, "registration_inflight": pending, "needed_accounts": deficit, "target_concurrency": concurrency, "updated_at": float64(now.Unix())}
 	s.mu.Unlock()
-	if settings.Enabled && settings.BaseURL != "" && settings.APIKey != "" && !backingOff {
-		for index := range min(deficit, max(0, concurrency-pending)) {
-			// 每个新订单按缺口归属决定入池验证要求：图片缺口内要求生图额度，对话缺口内要求对话额度
-			position := pending + index
-			order := repository.RegistrationOrder{RequestID: strings.ReplaceAll(uuid.NewString(), "-", ""), BaseURL: settings.BaseURL, Status: orderSubmitting, CreatedAt: float64(now.Unix()), UpdatedAt: float64(now.Unix()),
-				RequireImage: imageRequired > position, RequireText: settings.TextEnabled && textRequired > position,
-				Trigger: orderTrigger(position, settings, textRequired, patrolRequired), MailboxType: mailboxTypeForPosition(position)}
-			if err := s.repo.SaveRegistrationOrder(ctx, order); err != nil {
-				return err
-			}
+	// 每次最多建一个号，建号后随机等待一段时间（默认 30–60 秒）再建下一个：
+	// 新号存活时间短，集中建一批容易在用上之前就失效
+	if settings.Enabled && settings.BaseURL != "" && settings.APIKey != "" && !backingOff && min(deficit, concurrency-pending) > 0 && !now.Before(s.nextOrderAt) {
+		// 新订单按缺口归属决定入池验证要求：图片缺口内要求生图额度，对话缺口内要求对话额度
+		position := pending
+		order := repository.RegistrationOrder{RequestID: strings.ReplaceAll(uuid.NewString(), "-", ""), BaseURL: settings.BaseURL, Status: orderSubmitting, CreatedAt: float64(now.Unix()), UpdatedAt: float64(now.Unix()),
+			RequireImage: imageRequired > position, RequireText: settings.TextEnabled && textRequired > position,
+			Trigger: orderTrigger(position, settings, textPatrolRequired, patrolRequired), MailboxType: mailboxTypeForPosition(position)}
+		if err := s.repo.SaveRegistrationOrder(ctx, order); err != nil {
+			return err
 		}
+		s.mu.Lock()
+		s.nextOrderAt = now.Add(s.orderDelay(settings))
+		s.mu.Unlock()
 	}
 	// 只保留最近 100 条已结束记录；活跃请求超时后也不丢弃
 	finished := []string{}

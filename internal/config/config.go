@@ -108,6 +108,11 @@ type Registration struct {
 	WarmupSeconds         *int   `yaml:"warmup_seconds,omitempty" json:"warmup_seconds"`
 	AccountWaitSeconds    *int   `yaml:"account_wait_seconds,omitempty" json:"account_wait_seconds"`
 	FailureBackoffSeconds *int   `yaml:"failure_backoff_seconds,omitempty" json:"failure_backoff_seconds"`
+	// AccountUploadCapacity 新号的文件上传次数（实测免费号多为 15），按需补号据此估算新号能服务几个商品
+	AccountUploadCapacity *int `yaml:"account_upload_capacity,omitempty" json:"account_upload_capacity"`
+	// 相邻两次建号之间随机等待 [OrderIntervalMinSeconds, OrderIntervalMaxSeconds] 秒，避免一次性建一批号
+	OrderIntervalMinSeconds *int `yaml:"order_interval_min_seconds,omitempty" json:"order_interval_min_seconds"`
+	OrderIntervalMaxSeconds *int `yaml:"order_interval_max_seconds,omitempty" json:"order_interval_max_seconds"`
 }
 
 // RegistrationSettings 是归一化后的注册联动设置。
@@ -134,6 +139,9 @@ type RegistrationSettings struct {
 	WarmupSeconds         int    `json:"warmup_seconds"`
 	AccountWaitSeconds    int    `json:"account_wait_seconds"`
 	FailureBackoffSeconds int    `json:"failure_backoff_seconds"`
+	AccountUploadCapacity   int `json:"account_upload_capacity"`
+	OrderIntervalMinSeconds int `json:"order_interval_min_seconds"`
+	OrderIntervalMaxSeconds int `json:"order_interval_max_seconds"`
 }
 
 func clampSetting(value *int, fallback int, minimum int, maximum int) int {
@@ -170,6 +178,9 @@ func (r Registration) Normalized() RegistrationSettings {
 	result.WarmupSeconds = clampSetting(r.WarmupSeconds, 300, 30, 3600)
 	result.AccountWaitSeconds = clampSetting(r.AccountWaitSeconds, 900, 30, 7200)
 	result.FailureBackoffSeconds = clampSetting(r.FailureBackoffSeconds, 300, 10, 3600)
+	result.AccountUploadCapacity = clampSetting(r.AccountUploadCapacity, 15, 1, 1000)
+	result.OrderIntervalMinSeconds = clampSetting(r.OrderIntervalMinSeconds, 30, 0, 3600)
+	result.OrderIntervalMaxSeconds = max(result.OrderIntervalMinSeconds, clampSetting(r.OrderIntervalMaxSeconds, 60, 0, 3600))
 	return result
 }
 

@@ -1,0 +1,250 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/basketikun/chatgpt2api/internal/config"
+	"github.com/basketikun/chatgpt2api/internal/repository"
+)
+
+func digestsOf(prefix string, count int) []string {
+	result := make([]string, count)
+	for index := range result {
+		result[index] = fmt.Sprintf("%s-%d", prefix, index)
+	}
+	return result
+}
+
+// 一个账号缓存了 A 商品的参考图但上传次数已用完：它能接 A，接不了要重新上传的 B，B 的缺口要补号。
+func TestPlanImageAccountsCountsEachTaskSeparately(t *testing.T) {
+	groups := []DemandGroup{{Images: 5, Digests: digestsOf("a", 3)}, {Images: 10, Digests: digestsOf("b", 3)}}
+	accounts := []supplyAccount{{Images: 20, Uploads: 0, Missing: []int{0, 3}}}
+	plan := planImageAccounts(groups, accounts, 20, 15)
+	if plan.ShortfallImages != 10 || plan.AccountsNeeded != 1 {
+		t.Fatalf("plan = %+v, want 10 images short and 1 account", plan)
+	}
+	// 上传次数够的账号能接两个商品，不需要补号
+	accounts = []supplyAccount{{Images: 20, Uploads: 10, Missing: []int{0, 3}}}
+	if plan := planImageAccounts(groups, accounts, 20, 15); plan.AccountsNeeded != 0 || plan.ShortfallImages != 0 {
+		t.Fatalf("plan = %+v, want no new accounts", plan)
+	}
+	// 上传次数未知的账号按够用处理
+	accounts = []supplyAccount{{Images: 20, Uploads: -1, Missing: []int{3, 3}}}
+	if plan := planImageAccounts(groups, accounts, 20, 15); plan.AccountsNeeded != 0 {
+		t.Fatalf("plan = %+v, want no new accounts when uploads are unknown", plan)
+	}
+}
+
+// 同一个账号的出图额度和上传次数在多个商品之间共享，不能重复计算。
+func TestPlanImageAccountsSharesAccountBetweenTasks(t *testing.T) {
+	groups := []DemandGroup{{Images: 15, Digests: digestsOf("a", 9)}, {Images: 15, Digests: digestsOf("b", 9)}}
+	accounts := []supplyAccount{{Images: 20, Uploads: 15, Missing: []int{9, 9}}}
+	plan := planImageAccounts(groups, accounts, 20, 15)
+	// 账号接完 A（15 张、上传 9 次）后只剩 5 张、6 次上传，传不完 B 的 9 张参考图 → B 全部 15 张要新号
+	if plan.ShortfallImages != 15 || plan.AccountsNeeded != 1 {
+		t.Fatalf("plan = %+v, want 15 images short and 1 account", plan)
+	}
+}
+
+// 新号上传次数有限：每个商品都要先上传参考图，一个新号服务不了太多商品。
+func TestPlanImageAccountsLimitsNewAccountsByUploads(t *testing.T) {
+	heavy := []DemandGroup{{Images: 5, Digests: digestsOf("a", 9)}, {Images: 5, Digests: digestsOf("b", 9)}, {Images: 5, Digests: digestsOf("c", 9)}}
+	// 按出图额度只需 ⌈15/20⌉=1 个号，但 9 张参考图 × 3 个商品要 27 次上传，每号 15 次只够 1 个商品
+	if plan := planImageAccounts(heavy, nil, 20, 15); plan.AccountsNeeded != 3 || plan.ShortfallImages != 15 {
+		t.Fatalf("plan = %+v, want 3 accounts", plan)
+	}
+	light := []DemandGroup{{Images: 5, Digests: digestsOf("a", 3)}, {Images: 5, Digests: digestsOf("b", 3)}, {Images: 5, Digests: digestsOf("c", 3)}}
+	if plan := planImageAccounts(light, nil, 20, 15); plan.AccountsNeeded != 1 {
+		t.Fatalf("plan = %+v, want 1 account for small reference sets", plan)
+	}
+	// 没有参考图的纯文生图只受出图额度限制
+	if plan := planImageAccounts([]DemandGroup{{Images: 100}}, nil, 20, 15); plan.AccountsNeeded != 5 {
+		t.Fatalf("plan = %+v, want 5 accounts for 100 images", plan)
+	}
+	// 参考图多于新号上传次数时，按服务层的兜底只上传能传的部分，仍按一个商品一个号估算
+	if plan := planImageAccounts([]DemandGroup{{Images: 4, Digests: digestsOf("x", 20)}}, nil, 20, 15); plan.AccountsNeeded != 1 {
+		t.Fatalf("plan = %+v, want 1 account", plan)
+	}
+}
+
+// 补号统计按每个商品自己的参考图判断：A 商品缓存在一个上传次数用完的账号上时，
+// 只算 A 能接上；B 商品的需求要补号，不能因为按 A 判断"账号够用"就不补。
+func TestAccountSupplyCountsEveryTaskReferences(t *testing.T) {
+	env, tasks, supply := newTaskEnv(t)
+	ctx := context.Background()
+	env.config.Registration = config.Registration{DemandEnabled: boolPointer(true), MinImageQuota: intPointer(0)}
+	imageA, imageB := []byte("product-a"), []byte("product-b")
+	env.add(t, "cached@example.com", repository.Account{Quota: 25, UploadRemaining: intPointer(0)})
+	env.accounts.References().GetOrUpload(ctx, "cached@example.com", imageA, func() (map[string]any, error) {
+		return map[string]any{"file_id": "fa"}, nil
+	})
+	for index, image := range [][]byte{imageA, imageB} {
+		if _, err := tasks.Submit(ctx, Identity{ID: "key-1", Routes: []string{"web"}}, ImageAPITaskInput{ClientTaskID: fmt.Sprintf("job-%d", index), DemandKey: fmt.Sprintf("product-%d", index), RemainingImages: 4,
+			Request: ImageRequest{Prompt: "set", Count: 4, Images: [][]byte{image}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	demand := tasks.DemandSnapshot()
+	if len(demand.Groups) != 2 {
+		t.Fatalf("groups = %+v, want one per product", demand.Groups)
+	}
+	if err := supply.tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	status := supply.Status(ctx)
+	if status["demand_shortfall_images"] != 4 || status["demand_required"] != 1 {
+		t.Fatalf("status = %v, want B's 4 images short and 1 account", status)
+	}
+}
+
+// 生图被限流暂停、上传冷却中的账号都不算可用额度。
+func TestImageSupplyAccountsSkipsPausedAccounts(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	future := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	env.add(t, "limited@example.com", repository.Account{Quota: 25, ImageBlockedUntil: &future})
+	env.add(t, "upload-cooling@example.com", repository.Account{Quota: 25, UploadRemaining: intPointer(10), UploadBlockedUntil: &future})
+	env.add(t, "ok@example.com", repository.Account{Quota: 25, UploadRemaining: intPointer(10)})
+	accounts, err := env.accounts.ImageSupplyAccounts(ctx, []DemandGroup{{Images: 1, Digests: []string{"d"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(accounts) != 2 {
+		t.Fatalf("accounts = %+v, want the limited account excluded", accounts)
+	}
+	uploads := map[int]int{}
+	for _, account := range accounts {
+		uploads[account.Uploads]++
+		if account.Missing[0] != 1 {
+			t.Fatalf("missing = %v, want 1 uncached reference", account.Missing)
+		}
+	}
+	if uploads[0] != 1 || uploads[10] != 1 {
+		t.Fatalf("uploads = %v, want the cooling account at 0", uploads)
+	}
+}
+
+// 新号存活时间短：一次只建一个号，相邻两次建号之间随机等待 30–60 秒。
+func TestAccountSupplySpacesOutOrders(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			var body map[string]any
+			json.NewDecoder(r.Body).Decode(&body)
+			json.NewEncoder(w).Encode(map[string]any{"request_id": body["request_id"], "status": "running"})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"request_id": r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:], "status": "running"})
+	}))
+	defer server.Close()
+	env, tasks, supply := newTaskEnv(t)
+	ctx := context.Background()
+	env.config.Registration = config.Registration{DemandEnabled: boolPointer(true), BaseURL: server.URL, APIKey: "secret", MinImageQuota: intPointer(0)}
+	clock := time.Now()
+	supply.now = func() time.Time { return clock }
+	tasks.Submit(ctx, Identity{ID: "key-1"}, ImageAPITaskInput{ClientTaskID: "job-1", RemainingImages: 100, Request: ImageRequest{Prompt: "cat", Count: 4}})
+	count := func() int {
+		orders, _ := env.repo.RegistrationOrders(ctx)
+		return len(orders)
+	}
+	supply.tick(ctx)
+	if count() != 1 {
+		t.Fatalf("first tick orders = %d, want 1", count())
+	}
+	wait := supply.nextOrderAt.Sub(clock)
+	if wait < 30*time.Second || wait > 60*time.Second {
+		t.Fatalf("next order wait = %s, want 30s–60s", wait)
+	}
+	// 等待期内不建新号
+	clock = clock.Add(wait - time.Second)
+	supply.tick(ctx)
+	if count() != 1 {
+		t.Fatalf("orders inside the wait = %d, want 1", count())
+	}
+	clock = clock.Add(time.Second)
+	supply.tick(ctx)
+	if count() != 2 {
+		t.Fatalf("orders after the wait = %d, want 2", count())
+	}
+	// 区间可配置，最大值小于最小值时取最小值
+	settings := config.Registration{OrderIntervalMinSeconds: intPointer(10), OrderIntervalMaxSeconds: intPointer(5)}.Normalized()
+	for range 20 {
+		if delay := randomOrderDelay(settings); delay != 10*time.Second {
+			t.Fatalf("delay = %s, want 10s", delay)
+		}
+	}
+	defaults := config.Registration{}.Normalized()
+	for range 50 {
+		if delay := randomOrderDelay(defaults); delay < 30*time.Second || delay > 60*time.Second {
+			t.Fatalf("default delay = %s, want 30s–60s", delay)
+		}
+	}
+}
+
+// 对话按需补号：巡检门槛都设为 0 时，没有请求就不建号；有请求在等对话账号时才建号，请求结束后需求消失。
+func TestAccountSupplyCreatesTextAccountsOnDemand(t *testing.T) {
+	env, _, supply := newTaskEnv(t)
+	ctx := context.Background()
+	env.config.Registration = config.Registration{DemandEnabled: boolPointer(true), TextEnabled: boolPointer(true), BaseURL: "http://c", APIKey: "k",
+		MinImageQuota: intPointer(0), MinTextAccounts: intPointer(0), MinTextQuota: intPointer(0)}
+	supply.orderDelay = func(config.RegistrationSettings) time.Duration { return 0 }
+	supply.tick(ctx)
+	if orders, _ := env.repo.RegistrationOrders(ctx); len(orders) != 0 {
+		t.Fatalf("idle orders = %d, want none", len(orders))
+	}
+	done := supply.TextWaitStarted()
+	supply.tick(ctx)
+	orders, _ := env.repo.RegistrationOrders(ctx)
+	if len(orders) != 1 || !orders[0].RequireText || orders[0].RequireImage || orders[0].Trigger != "demand" {
+		t.Fatalf("orders = %+v, want one text demand order", orders)
+	}
+	if status := supply.Status(ctx); status["text_waiters"] != 1 || status["text_demand_required"] != 1 {
+		t.Fatalf("status = %v", status)
+	}
+	// 注册中的订单已覆盖需求，不重复下单
+	supply.tick(ctx)
+	if orders, _ := env.repo.RegistrationOrders(ctx); len(orders) != 1 {
+		t.Fatalf("orders = %d, want still 1 while registering", len(orders))
+	}
+	done()
+	done()
+	if supply.textWaiting() != 0 {
+		t.Fatalf("waiters = %d after release", supply.textWaiting())
+	}
+}
+
+// 等待对话账号的请求会登记为对话需求，结束（超时或取消）后撤销登记。
+func TestTextTokenWaitRegistersDemand(t *testing.T) {
+	env, _, supply := newTaskEnv(t)
+	env.config.Registration = config.Registration{TextEnabled: boolPointer(true), AccountWaitSeconds: intPointer(30)}
+	logs := NewLogService(env.repo)
+	ai := NewAIService(env.accounts, nil, nil, logs, env.proxy, env.config)
+	ai.SetSupply(supply)
+	callLog := logs.NewCallLog(Identity{ID: "key-1"}, "/v1/chat/completions", "auto", "test", "", time.Now())
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ai.textTokenWithWait(ctx, map[string]bool{}, nil, "auto", callLog)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for supply.textWaiting() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("waiting request was not registered as text demand")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	wg.Wait()
+	if supply.textWaiting() != 0 {
+		t.Fatalf("waiters = %d after the request ended", supply.textWaiting())
+	}
+}
