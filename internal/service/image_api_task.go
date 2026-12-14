@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"maps"
 	"os"
@@ -80,10 +81,12 @@ type ImageAPITaskService struct {
 	wake      chan struct{}
 	supply    *AccountSupplyService
 	now       func() time.Time
+	// images 默认是 ai.Images，测试里替换为假上游
+	images func(context.Context, ImageRequest, *CallLog) ([]ImageResult, error)
 }
 
 func NewImageAPITaskService(repo *repository.Repository, ai *AIService, accounts *AccountService, logs *LogService, cfg *config.Config) *ImageAPITaskService {
-	return &ImageAPITaskService{repo: repo, ai: ai, accounts: accounts, logs: logs, config: cfg, inputDir: filepath.Join("data", "image_task_inputs"), tasks: map[string]map[string]any{}, active: map[string]bool{}, wake: make(chan struct{}, 1), now: time.Now}
+	return &ImageAPITaskService{repo: repo, ai: ai, accounts: accounts, logs: logs, config: cfg, inputDir: filepath.Join("data", "image_task_inputs"), tasks: map[string]map[string]any{}, active: map[string]bool{}, wake: make(chan struct{}, 1), now: time.Now, images: ai.Images}
 }
 
 // SetSupply 接入补号服务：任务排队或结束时唤醒它重新计算缺口。
@@ -236,7 +239,7 @@ func PublicTask(record map[string]any, now time.Time) map[string]any {
 		item["phase"] = record["status"]
 	}
 	item["business_task_id"] = recordString(record, "business_task_id")
-	for _, key := range []string{"conversation_id", "data", "usage", "error", "error_code", "progress", "duration_ms"} {
+	for _, key := range []string{"conversation_id", "data", "usage", "error", "error_code", "progress", "duration_ms", "partial"} {
 		if value, ok := record[key]; ok && value != nil && value != "" {
 			item[key] = value
 		}
@@ -368,8 +371,8 @@ func (s *ImageAPITaskService) List(ctx context.Context, identity Identity, ids [
 	return map[string]any{"items": items, "missing_ids": missing}
 }
 
-// Cancel 取消任务：排队中立即结束；已开始的上游生成先完成，再进入取消终态，
-// 避免调用方切换渠道后重复生成。
+// Cancel 取消任务：排队中立即结束；已开始的上游生成先完成，避免调用方切换渠道后重复生成。
+// 上游已出的图片额度已经消耗，仍按成功返回；一张都没出才进入错误终态。
 func (s *ImageAPITaskService) Cancel(identity Identity, taskID string) (map[string]any, error) {
 	key := taskKey(taskOwner(identity), strings.TrimSpace(taskID))
 	s.mu.Lock()
@@ -659,7 +662,7 @@ func (s *ImageAPITaskService) run(key string, identity Identity, mode string, in
 		s.signal()
 		s.supply.Wake()
 	}()
-	request := ImageRequest{Prompt: input.Prompt, Model: input.Model, Count: max(1, input.N), Size: input.Size, Quality: input.Quality, ResponseFormat: "url", BaseURL: input.BaseURL}
+	request := ImageRequest{Prompt: input.Prompt, Model: input.Model, Count: max(1, input.N), Size: input.Size, Quality: input.Quality, ResponseFormat: "url", BaseURL: input.BaseURL, AllowPartial: true}
 	// 调用方沿用原 Python 版的模型名（如 gpt-image-2），统一映射到本服务配置的生图模型
 	if !s.ai.IsImageModel(request.Model) {
 		request.Model = s.config.ImageModelName
@@ -677,23 +680,28 @@ func (s *ImageAPITaskService) run(key string, identity Identity, mode string, in
 		endpoint, summary = "/api/image-tasks/edits", "图生图任务"
 	}
 	callLog := s.logs.NewCallLog(identity, endpoint, input.Model, summary, input.Prompt, started)
-	results, err := s.ai.Images(context.Background(), request, callLog)
+	results, err := s.images(context.Background(), request, callLog)
 	duration := time.Since(started).Milliseconds()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cancelled, _ := s.tasks[key]["cancel_requested"].(bool)
-	if err == nil {
+	// 已生成的图片额度已经消耗：取消请求或其余张数失败都照常交付，避免调用方重复生成。
+	if len(results) > 0 {
 		s.completed = append(s.completed, completedImages{at: time.Now(), count: len(results)})
 		data := make([]map[string]any, 0, len(results))
 		for _, result := range results {
 			data = append(data, map[string]any{"url": result.URL, "revised_prompt": result.RevisedPrompt})
 		}
-		if cancelled {
-			s.updateLocked(key, map[string]any{"status": taskError, "phase": "error", "data": []any{}, "error": "任务已取消", "error_code": "cancelled", "duration_ms": duration})
-			return
+		values := map[string]any{"status": taskSuccess, "phase": "success", "data": data, "usage": ImageUsage(request, results), "error": "", "error_code": "", "duration_ms": duration}
+		if err != nil {
+			// 部分成功：返回已出的张数，error 记录其余张数的失败原因，调用方按 data 实际张数计数
+			values["error"], values["partial"] = fmt.Sprintf("请求 %d 张，生成 %d 张：%s", request.Count, len(results), err.Error()), true
 		}
-		s.updateLocked(key, map[string]any{"status": taskSuccess, "phase": "success", "data": data, "usage": ImageUsage(request, results), "error": "", "error_code": "", "duration_ms": duration})
+		s.updateLocked(key, values)
 		return
+	}
+	if err == nil {
+		err = errors.New("上游没有返回图片")
 	}
 	values := map[string]any{"data": []any{}, "duration_ms": duration, "error_code": "upstream_error"}
 	var imageErr *ImageError

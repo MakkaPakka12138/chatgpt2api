@@ -18,10 +18,10 @@ A = OpenAI Control，B = 本服务 chatgpt2api，C = 注册服务（gpt-auto-reg
 - `POST /api/image-tasks/generations`：JSON，`client_task_id`（必填，≤200）、`prompt`、`model`、`size`、`quality`、`n`（1–4）、`business_task_id`、`demand_key`、`remaining_images`（0–10000）。
 - `POST /api/image-tasks/edits`：multipart（`image` / `image[]` / `mask` 文件或图片地址）或 JSON 图片引用，字段同上。
 - `GET /api/image-tasks?ids=a,b`：返回 `items` 和 `missing_ids`；不带 ids 返回该密钥的全部任务。
-- `POST /api/image-tasks/{id}/cancel`：排队任务立即取消；已开始的上游生成先结束再进入取消终态，防止 A 切换渠道造成重复生成。
+- `POST /api/image-tasks/{id}/cancel`：排队任务立即取消；已开始的上游生成先跑完，防止 A 切换渠道造成重复生成。跑完后已出的图仍按 `success` 返回（额度已经消耗），一张没出才进入错误终态。
 - `POST /api/image-tasks/{id}/resume-poll`：`extra_timeout_secs`（5–120），对生图超时但已有会话号的任务继续等待结果。
 
-同一 `client_task_id` 重复提交返回原任务；输入不同（`remaining_images` 除外）返回 400。状态沿用 `queued/running/success/error`，`phase` 为 `queued_generation`、`waiting_account`、`generating`、`cancelling`、`success`、`error`。成功结果 `data` 为 `[{url, revised_prompt}]`，附带 `usage`。
+同一 `client_task_id` 重复提交返回原任务；输入不同（`remaining_images` 除外）返回 400。状态沿用 `queued/running/success/error`，`phase` 为 `queued_generation`、`waiting_account`、`generating`、`cancelling`、`success`、`error`。成功结果 `data` 为 `[{url, revised_prompt}]`，附带 `usage`。`n > 1` 时部分张数失败也返回 `success`：`data` 只含已出的图，`partial: true`，`error` 写明请求与生成张数及失败原因；调用方按 `data` 实际张数计数。
 
 调用方传入的模型名（如 `gpt-image-2`）不是本服务配置的生图模型名时，统一按配置的生图模型生成，任务记录仍显示原模型名。
 

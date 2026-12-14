@@ -69,6 +69,9 @@ type ImageRequest struct {
 	Masks          [][]byte
 	MaskNames      []string
 	MaskMIMEs      []string
+	// AllowPartial：n > 1 时部分张数失败也返回已生成的图片（同时返回错误）。
+	// 额度已经消耗，丢弃已出的图只会让调用方重复生成；同步接口保持全部成功才返回。
+	AllowPartial bool
 }
 type ImageResult struct {
 	B64           string
@@ -621,6 +624,7 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 	}
 	request.Images = applyMasks(request.Images, request.Masks)
 	results := make([]ImageResult, request.Count)
+	succeeded := make([]bool, request.Count)
 	errs := make(chan error, request.Count)
 	var wait sync.WaitGroup
 	for index := range request.Count {
@@ -632,7 +636,7 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 			for attempt := 0; ; {
 				result, retry, err := s.generateImage(ctx, request, callLog, index, state)
 				if err == nil {
-					results[index] = result
+					results[index], succeeded[index] = result, true
 					return
 				}
 				// 上游没调用生图工具（多为"消息过长"）的失败很快，换号重发通常能成功，
@@ -672,6 +676,16 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 				detail["account_selection"] = imageErr.Selection
 			}
 		}
+		partial := partialImageResults(results, succeeded)
+		if request.AllowPartial && len(partial) > 0 {
+			urls := make([]string, 0, len(partial))
+			for _, result := range partial {
+				urls = append(urls, result.URL)
+			}
+			detail["urls"], detail["requested"], detail["returned"] = urls, request.Count, len(partial)
+			callLog.Save("部分完成", "success", detail)
+			return partial, err
+		}
 		callLog.Save("调用失败", "failed", detail)
 		return nil, err
 	}
@@ -681,6 +695,17 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 	}
 	callLog.Save("调用完成", "success", map[string]any{"urls": urls})
 	return results, nil
+}
+
+// partialImageResults 按原顺序取出已成功生成的图片。
+func partialImageResults(results []ImageResult, succeeded []bool) []ImageResult {
+	partial := make([]ImageResult, 0, len(results))
+	for index, result := range results {
+		if succeeded[index] {
+			partial = append(partial, result)
+		}
+	}
+	return partial
 }
 
 // textTokenWithWait 选择对话账号；开启对话补号时没有可用账号会唤醒补号并等待，
